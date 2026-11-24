@@ -337,6 +337,17 @@
     - recovered_profile_apply | default(false) | bool
     - recovered_profile_assessment.status == 'AssociationRequired'
 
+- name: Reject SSM API errors after polling
+  ansible.builtin.assert:
+    that:
+      - recovered_ssm_refreshed.rc == 0
+    fail_msg: >-
+      SSM API query failed. This is an AWS API or permission
+      error, not an offline-agent remediation condition.
+  when:
+    - recovered_profile_apply | default(false) | bool
+    - recovered_profile_assessment.status == 'AssociationRequired'
+
 - name: Publish refreshed SSM readiness
   ansible.builtin.set_fact:
     recovered_instance_ssm_result:
@@ -361,17 +372,6 @@
             | list | length
           ) > 0
         }}
-  when:
-    - recovered_profile_apply | default(false) | bool
-    - recovered_profile_assessment.status == 'AssociationRequired'
-
-- name: Reject SSM API errors after polling
-  ansible.builtin.assert:
-    that:
-      - recovered_ssm_refreshed.rc == 0
-    fail_msg: >-
-      SSM API query failed. This is an AWS API or permission
-      error, not an offline-agent remediation condition.
   when:
     - recovered_profile_apply | default(false) | bool
     - recovered_profile_assessment.status == 'AssociationRequired'
