@@ -1,0 +1,45 @@
+---
+- name: Read IAM role from approved instance profile
+  ansible.builtin.set_fact:
+    recovered_ssm_role_name: "{{ recovered_approved_profile.Roles[0].RoleName }}"
+
+- name: Query IAM role managed policies
+  ansible.builtin.command:
+    argv:
+      - aws
+      - iam
+      - list-attached-role-policies
+      - --role-name
+      - "{{ recovered_ssm_role_name }}"
+      - --output
+      - json
+  environment:
+    AWS_ACCESS_KEY_ID: "{{ assume_role_aws_auth.access_key }}"
+    AWS_SECRET_ACCESS_KEY: "{{ assume_role_aws_auth.secret_key }}"
+    AWS_SESSION_TOKEN: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_ssm_role_policies
+  changed_when: false
+  no_log: true
+
+- name: Validate approved SSM policy attachment
+  ansible.builtin.assert:
+    that:
+      - >-
+        (
+          recovered_ssm_role_policies.stdout
+          | from_json
+        ).AttachedPolicies
+        | map(attribute='PolicyArn')
+        | intersect(recovered_allowed_ssm_policy_arns)
+        | length > 0
+    fail_msg: >-
+      The approved instance profile role does not have an
+      allowlisted SSM management policy attached.
+  vars:
+    recovered_allowed_ssm_policy_arns: >-
+      {{
+        [
+          'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore'
+        ]
+        + (recovered_additional_ssm_policy_arns | default([]))
+      }}

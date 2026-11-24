@@ -1,0 +1,27 @@
+---
+- name: Validate recovery authorization inputs
+  ansible.builtin.assert:
+    that:
+      - recovered_approval_tag_key is defined
+      - recovered_approval_tag_key is string
+      - recovered_approval_tag_key | trim | length > 0
+      - recovered_approval_tag_value is defined
+      - recovered_approval_tag_value is string
+      - recovered_approval_tag_value | trim | length > 0
+    fail_msg: >-
+      Explicit recovery batch identification is required
+      before IAM instance-profile association.
+
+- name: Verify restored instance belongs to approved recovery batch
+  ansible.builtin.assert:
+    that:
+      - >-
+        (
+          recovered_instance_info.instances[0].tags
+          | default({})
+        ).get(recovered_approval_tag_key, '')
+        ==
+        recovered_approval_tag_value
+    fail_msg: >-
+      Recovered EC2 instance does not belong to the approved
+      recovery batch. IAM profile association is prohibited.

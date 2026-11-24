@@ -1,0 +1,394 @@
+---
+- name: Validate recovered instance discovery inputs
+  ansible.builtin.assert:
+    that:
+      - recovered_instance_id is defined
+      - recovered_instance_id is match('^i-[0-9a-fA-F]{8,17}$')
+      - recovered_expected_vpc_id is defined
+      - recovered_expected_vpc_id is match('^vpc-[0-9a-fA-F]{8,17}$')
+      - assume_role_aws_auth is defined
+    fail_msg: >-
+      Supply an approved EC2 instance ID, its expected IRE VPC ID,
+      and valid assumed-role AWS credentials.
+
+- name: Discover recovered EC2 instance
+  amazon.aws.ec2_instance_info:
+    instance_ids:
+      - "{{ recovered_instance_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_instance_info
+  changed_when: false
+  no_log: true
+
+- name: Validate recovered instance exists
+  ansible.builtin.assert:
+    that:
+      - recovered_instance_info.instances | length == 1
+    fail_msg: "The requested EC2 instance was not found."
+
+- name: Validate approved IRE VPC
+  ansible.builtin.assert:
+    that:
+      - recovered_instance_info.instances[0].vpc_id == recovered_expected_vpc_id
+    fail_msg: >-
+      Recovered instance is not located in the approved IRE VPC.
+
+- name: Publish recovered instance discovery result
+  ansible.builtin.set_fact:
+    recovered_instance_discovery_result:
+      instance_id: "{{ recovered_instance_id }}"
+      vpc_id: "{{ recovered_instance_info.instances[0].vpc_id }}"
+      subnet_id: "{{ recovered_instance_info.instances[0].subnet_id }}"
+      state: "{{ recovered_instance_info.instances[0].state.name }}"
+      iam_instance_profile: >-
+        {{
+          recovered_instance_info.instances[0]
+          .iam_instance_profile
+          | default({})
+        }}
+      discovery_status: passed
+
+- name: Display recovered instance discovery summary
+  ansible.builtin.debug:
+    var: recovered_instance_discovery_result
+
+- name: Query SSM managed-instance registration
+  ansible.builtin.command:
+    argv:
+      - aws
+      - ssm
+      - describe-instance-information
+      - --region
+      - "{{ assume_role_aws_auth.region }}"
+      - --filters
+      - "Key=InstanceIds,Values={{ recovered_instance_id }}"
+      - --output
+      - json
+  environment:
+    AWS_ACCESS_KEY_ID: "{{ assume_role_aws_auth.access_key }}"
+    AWS_SECRET_ACCESS_KEY: "{{ assume_role_aws_auth.secret_key }}"
+    AWS_SESSION_TOKEN: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_ssm_instance_information
+  changed_when: false
+  no_log: true
+
+- name: Derive recovered instance SSM registration status
+  ansible.builtin.set_fact:
+    recovered_ssm_registration: >-
+      {{
+        (
+          recovered_ssm_instance_information.stdout
+          | from_json
+        ).InstanceInformationList
+      }}
+  no_log: true
+
+- name: Publish recovered instance SSM readiness
+  ansible.builtin.set_fact:
+    recovered_instance_ssm_result:
+      instance_id: "{{ recovered_instance_id }}"
+      registration_status: >-
+        {{
+          'NotRegistered'
+          if recovered_ssm_registration | length == 0
+          else recovered_ssm_registration[0].PingStatus
+        }}
+      ssm_ready: >-
+        {{
+          recovered_ssm_registration | length > 0
+          and recovered_ssm_registration[0].PingStatus == 'Online'
+        }}
+
+- name: Display SSM readiness
+  ansible.builtin.debug:
+    var: recovered_instance_ssm_result
+
+- name: Validate approved SSM profile name
+  ansible.builtin.assert:
+    that:
+      - recovered_approved_ssm_profile_name is defined
+      - recovered_approved_ssm_profile_name is string
+      - recovered_approved_ssm_profile_name | trim | length > 0
+    fail_msg: >-
+      Supply the approved SSM instance profile name from the
+      Platform contract.
+
+- name: Query approved IAM instance profile
+  ansible.builtin.command:
+    argv:
+      - aws
+      - iam
+      - get-instance-profile
+      - --instance-profile-name
+      - "{{ recovered_approved_ssm_profile_name }}"
+      - --output
+      - json
+  environment:
+    AWS_ACCESS_KEY_ID: "{{ assume_role_aws_auth.access_key }}"
+    AWS_SECRET_ACCESS_KEY: "{{ assume_role_aws_auth.secret_key }}"
+    AWS_SESSION_TOKEN: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_approved_profile_query
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Reject unexpected IAM profile lookup failures
+  ansible.builtin.assert:
+    that:
+      - >-
+        recovered_approved_profile_query.rc == 0
+        or
+        'NoSuchEntity' in
+        (recovered_approved_profile_query.stderr | default(''))
+    fail_msg: >-
+      Approved IAM instance profile lookup failed for a reason
+      other than profile absence. Check IAM permissions, AWS
+      authentication, and API availability.
+  when:
+    - recovered_approved_profile_query.rc != 0
+- name: Derive approved profile information
+  ansible.builtin.set_fact:
+    recovered_approved_profile: >-
+      {{
+        (recovered_approved_profile_query.stdout | from_json).InstanceProfile
+        if recovered_approved_profile_query.rc == 0
+        else {}
+      }}
+  no_log: true
+
+- name: Determine instance profile association status
+  ansible.builtin.set_fact:
+    recovered_profile_assessment:
+      instance_id: "{{ recovered_instance_id }}"
+      approved_profile_name: "{{ recovered_approved_ssm_profile_name }}"
+      status: >-
+        {{
+          'ApprovedProfileMissing'
+          if recovered_approved_profile_query.rc != 0
+          else 'AssociationRequired'
+          if not recovered_instance_info.instances[0].iam_instance_profile | default({})
+          else 'AlreadyCompliant'
+          if (
+            recovered_instance_info.instances[0].iam_instance_profile.arn
+            ==
+            recovered_approved_profile.Arn
+          )
+          else 'Conflict'
+        }}
+
+- name: Display instance profile assessment
+  ansible.builtin.debug:
+    var: recovered_profile_assessment
+
+
+- name: Validate approved profile SSM policy
+  ansible.builtin.include_tasks: validate_ssm_policy.yml
+  when:
+    - recovered_profile_apply | default(false) | bool
+    - recovered_profile_assessment.status == 'AssociationRequired'
+    - recovered_approved_profile.Roles | default([]) | length == 1
+
+- name: Validate approved recovery target
+  ansible.builtin.include_tasks: authorize_association.yml
+  when:
+    - recovered_profile_apply | default(false) | bool
+    - recovered_profile_assessment.status == 'AssociationRequired'
+
+- name: Validate explicitly authorized profile association
+  ansible.builtin.assert:
+    that:
+      - recovered_recovery_approved | default(false) | bool
+      - recovered_profile_assessment.status in
+        ['AssociationRequired', 'AlreadyCompliant']
+      - recovered_approved_profile.Roles | default([]) | length == 1
+      - recovered_instance_info.instances[0].state.name in
+        ['running', 'stopped']
+    fail_msg: >-
+      IAM profile association is not authorized, the profile is
+      missing or conflicting, its IAM role is invalid, or the
+      instance is not in a supported state.
+  when:
+    - recovered_profile_apply | default(false) | bool
+
+- name: Associate approved SSM instance profile
+  ansible.builtin.command:
+    argv:
+      - aws
+      - ec2
+      - associate-iam-instance-profile
+      - --region
+      - "{{ assume_role_aws_auth.region }}"
+      - --instance-id
+      - "{{ recovered_instance_id }}"
+      - --iam-instance-profile
+      - "Name={{ recovered_approved_ssm_profile_name }}"
+      - --output
+      - json
+  environment:
+    AWS_ACCESS_KEY_ID: "{{ assume_role_aws_auth.access_key }}"
+    AWS_SECRET_ACCESS_KEY: "{{ assume_role_aws_auth.secret_key }}"
+    AWS_SESSION_TOKEN: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_profile_association_result
+  no_log: true
+  when:
+    - recovered_profile_apply | default(false) | bool
+    - recovered_profile_assessment.status == 'AssociationRequired'
+
+- name: Publish IAM profile association outcome
+  ansible.builtin.set_fact:
+    recovered_profile_action:
+      instance_id: "{{ recovered_instance_id }}"
+      status: >-
+        {{
+          'AssociationRequested'
+          if (
+            recovered_profile_apply | default(false) | bool
+            and recovered_profile_assessment.status == 'AssociationRequired'
+          )
+          else 'AlreadyCompliant'
+          if recovered_profile_assessment.status == 'AlreadyCompliant'
+          else 'ApprovalRequired'
+          if recovered_profile_assessment.status == 'AssociationRequired'
+          else recovered_profile_assessment.status
+        }}
+
+- name: Display IAM profile association outcome
+  ansible.builtin.debug:
+    var: recovered_profile_action
+
+- name: Wait for approved IAM profile association
+  ansible.builtin.command:
+    argv:
+      - aws
+      - ec2
+      - describe-iam-instance-profile-associations
+      - --region
+      - "{{ assume_role_aws_auth.region }}"
+      - --filters
+      - "Name=instance-id,Values={{ recovered_instance_id }}"
+      - --query
+      - "IamInstanceProfileAssociations[?State=='associated'].IamInstanceProfile.Arn"
+      - --output
+      - json
+  environment:
+    AWS_ACCESS_KEY_ID: "{{ assume_role_aws_auth.access_key }}"
+    AWS_SECRET_ACCESS_KEY: "{{ assume_role_aws_auth.secret_key }}"
+    AWS_SESSION_TOKEN: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_profile_verify
+  changed_when: false
+  until: >-
+    recovered_profile_verify.rc == 0
+    and recovered_approved_profile.Arn in
+    (recovered_profile_verify.stdout | from_json)
+  retries: 18
+  delay: 5
+  no_log: true
+  when:
+    - recovered_profile_apply | default(false) | bool
+    - recovered_profile_assessment.status == 'AssociationRequired'
+
+- name: Confirm completed IAM profile association
+  ansible.builtin.set_fact:
+    recovered_profile_action:
+      instance_id: "{{ recovered_instance_id }}"
+      status: "AssociationVerified"
+  when:
+    - recovered_profile_apply | default(false) | bool
+    - recovered_profile_assessment.status == 'AssociationRequired'
+
+- name: Refresh SSM readiness after profile association
+  ansible.builtin.command:
+    argv:
+      - aws
+      - ssm
+      - describe-instance-information
+      - --region
+      - "{{ assume_role_aws_auth.region }}"
+      - --filters
+      - "Key=InstanceIds,Values={{ recovered_instance_id }}"
+      - --output
+      - json
+  environment:
+    AWS_ACCESS_KEY_ID: "{{ assume_role_aws_auth.access_key }}"
+    AWS_SECRET_ACCESS_KEY: "{{ assume_role_aws_auth.secret_key }}"
+    AWS_SESSION_TOKEN: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_ssm_refreshed
+  changed_when: false
+  no_log: true
+  until: >-
+    recovered_ssm_refreshed.rc == 0
+    and
+    (
+      (
+        recovered_ssm_refreshed.stdout | from_json
+      ).InstanceInformationList
+      | selectattr('PingStatus', 'equalto', 'Online')
+      | list
+      | length
+    ) > 0
+  retries: 18
+  delay: 10
+  failed_when: recovered_ssm_refreshed.rc != 0
+  ignore_errors: true
+  when:
+    - recovered_profile_apply | default(false) | bool
+    - recovered_profile_assessment.status == 'AssociationRequired'
+
+- name: Publish refreshed SSM readiness
+  ansible.builtin.set_fact:
+    recovered_instance_ssm_result:
+      instance_id: "{{ recovered_instance_id }}"
+      registration_status: >-
+        {{
+          'NotRegistered'
+          if (
+            (recovered_ssm_refreshed.stdout | from_json)
+            .InstanceInformationList | length == 0
+          )
+          else
+          (recovered_ssm_refreshed.stdout | from_json)
+          .InstanceInformationList[0].PingStatus
+        }}
+      ssm_ready: >-
+        {{
+          (
+            (recovered_ssm_refreshed.stdout | from_json)
+            .InstanceInformationList
+            | selectattr('PingStatus', 'equalto', 'Online')
+            | list | length
+          ) > 0
+        }}
+  when:
+    - recovered_profile_apply | default(false) | bool
+    - recovered_profile_assessment.status == 'AssociationRequired'
+
+- name: Reject SSM API errors after polling
+  ansible.builtin.assert:
+    that:
+      - recovered_ssm_refreshed.rc == 0
+    fail_msg: >-
+      SSM API query failed. This is an AWS API or permission
+      error, not an offline-agent remediation condition.
+  when:
+    - recovered_profile_apply | default(false) | bool
+    - recovered_profile_assessment.status == 'AssociationRequired'
+
+- name: Publish final recovery bootstrap readiness
+  ansible.builtin.set_fact:
+    recovered_instance_bootstrap_status: >-
+      {{
+        'BlockedProfileAssessment'
+        if recovered_profile_assessment.status in
+          ['Conflict', 'ApprovedProfileMissing']
+        else 'ProfileAssociationApprovalRequired'
+        if (
+          recovered_profile_assessment.status == 'AssociationRequired'
+          and not (recovered_profile_apply | default(false) | bool)
+        )
+        else 'ReadyForOSBootstrap'
+        if recovered_instance_ssm_result.ssm_ready | bool
+        else 'OfflineRemediationRequired'
+      }}

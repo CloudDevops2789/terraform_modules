@@ -1,0 +1,26 @@
+---
+- name: Discover and assess a Commvault-restored EC2 instance
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  pre_tasks:
+    - name: Assume approved IRE AWS role
+      ansible.builtin.include_role:
+        name: ire_platform.aws.assume_role
+      vars:
+        assume_role_application_name: "ire-recovered-ssm"
+
+  tasks:
+    - name: Assess restored instance and SSM readiness
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_instance_ssm
+
+    - name: Publish recovery bootstrap assessment
+      ansible.builtin.set_stats:
+        data:
+          recovered_instance_discovery: "{{ recovered_instance_discovery_result }}"
+          recovered_instance_ssm_readiness: "{{ recovered_instance_ssm_result }}"
+          recovered_instance_profile_assessment: "{{ recovered_profile_assessment }}"
+          recovered_instance_profile_action: "{{ recovered_profile_action }}"
+          recovered_instance_bootstrap_status: "{{ recovered_instance_bootstrap_status }}"
