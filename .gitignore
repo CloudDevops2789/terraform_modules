@@ -48,3 +48,12 @@ terraform/modules/**/.terraform.lock.hcl
 
 # Home-lab AWX runtime bindings
 aap/home-lab/runtime.yml
+
+# Terraform local runtime artifacts
+*.tfstate
+*.tfstate.*
+*.tfplan
+**/tfplan
+**/.terraform/
+crash.log
+crash.*.log
