@@ -1,0 +1,111 @@
+---
+- name: Test exclusive recovery target claim
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    test_bucket: "{{ lookup('env', 'IRE_TEST_BUCKET') }}"
+    test_prefix: "{{ lookup('env', 'IRE_TEST_PREFIX') }}"
+    test_target: "{{ lookup('env', 'IRE_TEST_TARGET_ID') }}"
+    operation_a: "{{ lookup('env', 'IRE_TEST_CLAIM_A') }}"
+    operation_b: "{{ lookup('env', 'IRE_TEST_CLAIM_B') }}"
+    credentials: >-
+      {{
+        lookup('pipe', 'aws configure export-credentials --format process')
+        | from_json
+      }}
+
+    claim_auth: &claim_auth
+      bucket: "{{ test_bucket }}"
+      prefix: "{{ test_prefix }}"
+      instance_id: "{{ test_target }}"
+      region: us-east-1
+      access_key: "{{ credentials.AccessKeyId }}"
+      secret_key: "{{ credentials.SecretAccessKey }}"
+      session_token: "{{ credentials.SessionToken | default('') }}"
+
+  tasks:
+    - name: Verify target is initially unclaimed
+      ire_platform.aws.recovery_target_claim:
+        <<: *claim_auth
+        action: read
+        operation_id: "{{ operation_a }}"
+      register: initial_claim
+      no_log: true
+
+    - name: Require unclaimed synthetic target
+      ansible.builtin.assert:
+        that:
+          - not initial_claim.exists
+
+    - name: Acquire target claim for operation A
+      ire_platform.aws.recovery_target_claim:
+        <<: *claim_auth
+        action: claim
+        operation_id: "{{ operation_a }}"
+      register: acquired_claim
+      no_log: true
+
+    - name: Verify operation A acquired ownership
+      ansible.builtin.assert:
+        that:
+          - acquired_claim.status == 'ClaimAcquired'
+          - acquired_claim.claim.operation_id == operation_a
+          - acquired_claim.claim.target_instance_id == test_target
+
+    - name: Attempt competing claim from operation B
+      ire_platform.aws.recovery_target_claim:
+        <<: *claim_auth
+        action: claim
+        operation_id: "{{ operation_b }}"
+      register: competing_claim
+      ignore_errors: true
+      no_log: true
+
+    - name: Require competing claim rejection
+      ansible.builtin.assert:
+        that:
+          - competing_claim is failed
+        success_msg: "PASS - Competing operation rejected"
+
+    - name: Attempt duplicate claim from operation A
+      ire_platform.aws.recovery_target_claim:
+        <<: *claim_auth
+        action: claim
+        operation_id: "{{ operation_a }}"
+      register: duplicate_claim
+      ignore_errors: true
+      no_log: true
+
+    - name: Require duplicate claim rejection
+      ansible.builtin.assert:
+        that:
+          - duplicate_claim is failed
+        success_msg: "PASS - Duplicate ownership request rejected"
+
+    - name: Read persisted target ownership
+      ire_platform.aws.recovery_target_claim:
+        <<: *claim_auth
+        action: read
+        operation_id: "{{ operation_a }}"
+      register: final_claim
+      no_log: true
+
+    - name: Verify original owner remains unchanged
+      ansible.builtin.assert:
+        that:
+          - final_claim.exists | bool
+          - final_claim.claim.operation_id == operation_a
+          - final_claim.claim.target_instance_id == test_target
+          - final_claim.claim.status == 'Claimed'
+        success_msg: "PASS - Exclusive target ownership preserved"
+
+    - name: Publish integration test evidence
+      ansible.builtin.debug:
+        msg:
+          target_id: "{{ test_target }}"
+          original_owner: "{{ operation_a }}"
+          competing_owner: "{{ operation_b }}"
+          claim_key: "{{ final_claim.key }}"
+          status: S3ExclusiveTargetClaimVerified

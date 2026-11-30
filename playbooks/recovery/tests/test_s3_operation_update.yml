@@ -1,0 +1,107 @@
+---
+- name: Test conditional S3 recovery phase updates
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    test_bucket: "{{ lookup('env', 'IRE_TEST_BUCKET') }}"
+    test_operation_id: "{{ lookup('env', 'IRE_TEST_OPERATION_ID') }}"
+    test_prefix: "{{ lookup('env', 'IRE_TEST_PREFIX') }}"
+    test_credentials: >-
+      {{
+        lookup('pipe', 'aws configure export-credentials --format process')
+        | from_json
+      }}
+
+    s3_auth: &s3_auth
+      bucket: "{{ test_bucket }}"
+      prefix: "{{ test_prefix }}"
+      operation_id: "{{ test_operation_id }}"
+      region: us-east-1
+      access_key: "{{ test_credentials.AccessKeyId }}"
+      secret_key: "{{ test_credentials.SecretAccessKey }}"
+      session_token: "{{ test_credentials.SessionToken | default('') }}"
+
+  tasks:
+    - name: Read initial recovery record
+      ire_platform.aws.recovery_operation_record:
+        <<: *s3_auth
+        action: read
+      register: initial
+      no_log: true
+
+    - name: Verify original Prepared state
+      ansible.builtin.assert:
+        that:
+          - initial.exists | bool
+          - initial.record.phase == 'Prepared'
+          - initial.etag | length > 0
+
+    - name: Advance recovery state with current ETag
+      ire_platform.aws.recovery_operation_update:
+        <<: *s3_auth
+        expected_etag: "{{ initial.etag }}"
+        expected_phase: Prepared
+        next_phase: StopRequested
+      register: transition
+      no_log: true
+
+    - name: Read updated recovery record
+      ire_platform.aws.recovery_operation_record:
+        <<: *s3_auth
+        action: read
+      register: updated
+      no_log: true
+
+    - name: Verify successful conditional transition
+      ansible.builtin.assert:
+        that:
+          - transition.status == 'Updated'
+          - updated.record.phase == 'StopRequested'
+          - updated.etag != initial.etag
+          - updated.record.target_instance_id == initial.record.target_instance_id
+          - updated.record.root_volume_id == initial.record.root_volume_id
+          - updated.record.rollback_snapshot_id == initial.record.rollback_snapshot_id
+          - updated.record.original_power_state == initial.record.original_power_state
+        success_msg: "PASS - Conditional update and record integrity"
+
+    - name: Attempt stale ETag update - expected rejection
+      ire_platform.aws.recovery_operation_update:
+        <<: *s3_auth
+        expected_etag: "{{ initial.etag }}"
+        expected_phase: Prepared
+        next_phase: StopRequested
+      register: stale_update
+      ignore_errors: true
+      no_log: true
+
+    - name: Require stale update to be rejected
+      ansible.builtin.assert:
+        that:
+          - stale_update is failed
+        success_msg: "PASS - Stale update rejected"
+
+    - name: Verify persisted state remains unchanged
+      ire_platform.aws.recovery_operation_record:
+        <<: *s3_auth
+        action: read
+      register: final
+      no_log: true
+
+    - name: Require unchanged record after rejection
+      ansible.builtin.assert:
+        that:
+          - final.record == updated.record
+          - final.etag == updated.etag
+        success_msg: "PASS - Recovery state protected from stale update"
+
+    - name: Display integration test results
+      ansible.builtin.debug:
+        msg:
+          operation_id: "{{ test_operation_id }}"
+          original_phase: "{{ initial.record.phase }}"
+          final_phase: "{{ final.record.phase }}"
+          stale_update_rejected: true
+          original_fields_preserved: true
+          status: S3ConditionalUpdateVerified

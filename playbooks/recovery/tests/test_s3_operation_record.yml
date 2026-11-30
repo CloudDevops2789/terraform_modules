@@ -1,0 +1,93 @@
+---
+- name: Integration-test S3 recovery operation persistence
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    test_bucket: "{{ lookup('env', 'IRE_TEST_BUCKET') }}"
+    test_operation_id: "{{ lookup('env', 'IRE_TEST_OPERATION_ID') }}"
+    test_prefix: "{{ lookup('env', 'IRE_TEST_PREFIX') }}"
+    test_credentials: >-
+      {{
+        lookup('pipe', 'aws configure export-credentials --format process')
+        | from_json
+      }}
+    test_record:
+      schema_version: 1
+      operation_id: "{{ test_operation_id }}"
+      phase: Prepared
+      target_instance_id: i-0123456789abcdef0
+      target_vpc_id: vpc-0123456789abcdef0
+      helper_instance_id: i-0abcdef0123456789
+      root_volume_id: vol-0123456789abcdef0
+      root_device: /dev/xvda
+      availability_zone: us-east-1a
+      rollback_snapshot_id: snap-0123456789abcdef0
+      original_power_state: running
+
+  tasks:
+    - name: Confirm test record does not exist
+      ire_platform.aws.recovery_operation_record:
+        action: read
+        bucket: "{{ test_bucket }}"
+        prefix: "{{ test_prefix }}"
+        operation_id: "{{ test_operation_id }}"
+        region: us-east-1
+        access_key: "{{ test_credentials.AccessKeyId }}"
+        secret_key: "{{ test_credentials.SecretAccessKey }}"
+        session_token: "{{ test_credentials.SessionToken | default('') }}"
+      register: initial_record
+      no_log: true
+
+    - name: Require unused test operation ID
+      ansible.builtin.assert:
+        that:
+          - not initial_record.exists
+
+    - name: Create synthetic recovery operation
+      ire_platform.aws.recovery_operation_record:
+        action: create
+        bucket: "{{ test_bucket }}"
+        prefix: "{{ test_prefix }}"
+        operation_id: "{{ test_operation_id }}"
+        record: "{{ test_record }}"
+        region: us-east-1
+        access_key: "{{ test_credentials.AccessKeyId }}"
+        secret_key: "{{ test_credentials.SecretAccessKey }}"
+        session_token: "{{ test_credentials.SessionToken | default('') }}"
+      register: created_record
+      no_log: true
+
+    - name: Read back persisted operation
+      ire_platform.aws.recovery_operation_record:
+        action: read
+        bucket: "{{ test_bucket }}"
+        prefix: "{{ test_prefix }}"
+        operation_id: "{{ test_operation_id }}"
+        region: us-east-1
+        access_key: "{{ test_credentials.AccessKeyId }}"
+        secret_key: "{{ test_credentials.SecretAccessKey }}"
+        session_token: "{{ test_credentials.SessionToken | default('') }}"
+      register: verified_record
+      no_log: true
+
+    - name: Verify persisted recovery identity
+      ansible.builtin.assert:
+        that:
+          - created_record.status == 'Created'
+          - created_record.exists | bool
+          - verified_record.exists | bool
+          - verified_record.record == test_record
+          - verified_record.record.phase == 'Prepared'
+          - verified_record.etag | length > 0
+        success_msg: "PASS - Recovery record created and verified in S3"
+
+    - name: Display test evidence
+      ansible.builtin.debug:
+        msg:
+          operation_id: "{{ test_operation_id }}"
+          bucket: "{{ test_bucket }}"
+          key: "{{ verified_record.key }}"
+          status: S3RecordPersistenceVerified
+          version_id: "{{ created_record.version_id | default('') }}"
