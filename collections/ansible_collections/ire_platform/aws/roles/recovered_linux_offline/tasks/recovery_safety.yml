@@ -1,0 +1,70 @@
+---
+- name: Validate explicit offline recovery authorization
+  ansible.builtin.assert:
+    that:
+      - recovered_offline_approved | default(false) | bool
+      - recovered_operation_id is defined
+      - recovered_operation_id | string is match('^[A-Za-z0-9_-]{8,64}$')
+      - recovered_helper_instance_id is defined
+      - recovered_helper_instance_id is match('^i-[0-9a-fA-F]{8,17}$')
+      - recovered_helper_instance_id != recovered_instance_id
+      - recovered_rollback_snapshot_id is defined
+      - recovered_rollback_snapshot_id is match('^snap-[0-9a-fA-F]{8,17}$')
+      - recovered_state_assessment is defined
+      - recovered_state_assessment.status in
+        ['ReadyForRecovery', 'RecoveryResumeRequired']
+    fail_msg: >-
+      Offline recovery requires explicit approval, a stable
+      operation ID, a separate helper, a rollback snapshot,
+      and a recognized recovery state.
+
+- name: Discover approved rollback snapshot
+  amazon.aws.ec2_snapshot_info:
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+    snapshot_ids:
+      - "{{ recovered_rollback_snapshot_id }}"
+  register: recovered_safety_snapshot
+  changed_when: false
+  no_log: true
+
+- name: Validate rollback snapshot identity and completion
+  ansible.builtin.assert:
+    that:
+      - recovered_safety_snapshot.snapshots | length == 1
+      - recovered_safety_snapshot.snapshots[0].snapshot_id ==
+        recovered_rollback_snapshot_id
+      - recovered_safety_snapshot.snapshots[0].volume_id ==
+        recovered_root_volume_id
+      - recovered_safety_snapshot.snapshots[0].state == 'completed'
+    fail_msg: >-
+      Rollback snapshot does not match the original
+      root EBS volume or has not completed.
+
+- name: Require approved rollback snapshot ownership
+  ansible.builtin.assert:
+    that:
+      - recovered_safety_snapshot.snapshots[0].get("tags", {}).get("RecoveryOperationId", "") == recovered_operation_id
+      - recovered_safety_snapshot.snapshots[0].get("tags", {}).get("RecoveryInstanceId", "") == recovered_instance_id
+      - recovered_safety_snapshot.snapshots[0].get("tags", {}).get("Purpose", "") == "OfflineSSMRecoveryRollback"
+    fail_msg: >-
+      Rollback snapshot is missing required recovery identity
+      tags or belongs to another recovery operation.
+
+- name: Publish recovery safety validation
+  ansible.builtin.set_fact:
+    recovered_safety_validation:
+      operation_id: "{{ recovered_operation_id }}"
+      target_instance_id: "{{ recovered_instance_id }}"
+      helper_instance_id: "{{ recovered_helper_instance_id }}"
+      root_volume_id: "{{ recovered_root_volume_id }}"
+      rollback_snapshot_id: "{{ recovered_rollback_snapshot_id }}"
+      recovery_state: "{{ recovered_state_assessment.status }}"
+      status: RecoverySafetyValidated
+      changes_performed: false
+
+- name: Display recovery safety validation
+  ansible.builtin.debug:
+    var: recovered_safety_validation

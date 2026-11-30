@@ -1,0 +1,28 @@
+---
+- name: Validate Linux offline recovery safety
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  pre_tasks:
+    - name: Assume approved IRE AWS role
+      ansible.builtin.include_role:
+        name: ire_platform.aws.assume_role
+      vars:
+        assume_role_application_name: "ire-recovered-ssm"
+
+  tasks:
+    - name: Assess current recovery state
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: recovery_state.yml
+
+    - name: Validate recovery authorization and snapshot
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: recovery_safety.yml
+
+    - name: Publish validated recovery contract
+      ansible.builtin.set_stats:
+        data:
+          recovered_safety_validation: "{{ recovered_safety_validation }}"
