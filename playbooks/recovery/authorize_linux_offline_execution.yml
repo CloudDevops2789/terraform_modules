@@ -1,0 +1,84 @@
+---
+- name: Authorize fresh Linux offline recovery execution
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  pre_tasks:
+    - name: Require explicit recovery execution approval
+      ansible.builtin.assert:
+        that:
+          - recovered_offline_approved | default(false) | bool
+          - recovered_ssm_run_check_approved | default(false) | bool
+        fail_msg: >-
+          Offline recovery authorization and SSM execution
+          approval must both be explicitly enabled.
+
+    - name: Assume approved IRE AWS role
+      ansible.builtin.include_role:
+        name: ire_platform.aws.assume_role
+      vars:
+        assume_role_application_name: "ire-recovered-ssm"
+
+  tasks:
+    - name: Assess current EC2 and EBS recovery state
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: recovery_state.yml
+
+    - name: Require fresh recovery state
+      ansible.builtin.assert:
+        that:
+          - recovered_state_assessment.status == 'ReadyForRecovery'
+          - recovered_state_assessment.target_instance_id == recovered_instance_id
+          - recovered_state_assessment.root_volume_id == recovered_root_volume_id
+        fail_msg: >-
+          The original root volume is not in the expected
+          initial attachment state. Use recovery-state
+          assessment rather than starting a fresh operation.
+
+    - name: Validate approved recovery helper
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: helper_identity.yml
+
+    - name: Verify recovery helper is SSM Online
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: helper_ssm_online.yml
+
+    - name: Validate recovery authorization and rollback snapshot
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: recovery_safety.yml
+
+    - name: Verify SSM command execution as root
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: helper_ssm_run_check.yml
+
+    - name: Require all execution checks to succeed
+      ansible.builtin.assert:
+        that:
+          - recovered_state_assessment.status == 'ReadyForRecovery'
+          - recovered_helper_identity_validation.status == 'HelperIdentityValidated'
+          - recovered_helper_ssm_validation.status == 'HelperSSMOnline'
+          - recovered_safety_validation.status == 'RecoverySafetyValidated'
+          - recovered_helper_run_validation.status == 'HelperRunCommandVerified'
+          - recovered_helper_run_validation.privileged_execution | bool
+        fail_msg: >-
+          Mandatory offline recovery execution checks
+          did not all succeed.
+
+    - name: Publish fresh recovery execution readiness
+      ansible.builtin.set_stats:
+        data:
+          recovered_execution_readiness:
+            operation_id: "{{ recovered_operation_id }}"
+            target_instance_id: "{{ recovered_instance_id }}"
+            helper_instance_id: "{{ recovered_helper_instance_id }}"
+            root_volume_id: "{{ recovered_root_volume_id }}"
+            rollback_snapshot_id: "{{ recovered_rollback_snapshot_id }}"
+            ssm_command_id: "{{ recovered_helper_run_validation.command_id }}"
+            status: FreshRecoveryChecksPassed
+            disk_operations_performed: false
