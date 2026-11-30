@@ -1,0 +1,65 @@
+---
+- name: Unit-test Linux offline recovery phases
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    original_attachment:
+      instance_id: "i-0123456789abcdef0"
+      device: "/dev/xvda"
+      status: attached
+
+    helper_attachment:
+      instance_id: "i-0abcdef0123456789"
+      device: "/dev/sdf"
+      status: attached
+
+    unexpected_attachment:
+      instance_id: "i-09999999999999999"
+      device: "/dev/sdf"
+      status: attached
+
+    scenarios:
+      - name: Target running
+        target_state: running
+        volume_state: in-use
+        attachments: ["{{ original_attachment }}"]
+        recovery_status: ReadyForRecovery
+        expected: TargetRunning
+
+      - name: Target stopped
+        target_state: stopped
+        volume_state: in-use
+        attachments: ["{{ original_attachment }}"]
+        recovery_status: ReadyForRecovery
+        expected: TargetStopped
+
+      - name: Root detached
+        target_state: stopped
+        volume_state: available
+        attachments: []
+        recovery_status: RecoveryResumeRequired
+        expected: DetachedAvailable
+
+      - name: Root attached to approved helper
+        target_state: stopped
+        volume_state: in-use
+        attachments: ["{{ helper_attachment }}"]
+        recovery_status: RecoveryResumeRequired
+        expected: HelperAttached
+
+      - name: Root attached to unexpected instance
+        target_state: stopped
+        volume_state: in-use
+        attachments: ["{{ unexpected_attachment }}"]
+        recovery_status: ManualInterventionRequired
+        expected: ManualInterventionRequired
+
+  tasks:
+    - name: Test each recovery lifecycle scenario
+      ansible.builtin.include_tasks: recovery_phase_case.yml
+      loop: "{{ scenarios }}"
+      loop_control:
+        loop_var: scenario
+        label: "{{ scenario.name }}"

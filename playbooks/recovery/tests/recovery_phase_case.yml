@@ -1,0 +1,32 @@
+---
+- name: Prepare simulated recovery state
+  ansible.builtin.set_fact:
+    recovery_state_target:
+      instances:
+        - state:
+            name: "{{ scenario.target_state }}"
+    recovery_state_volume:
+      status: "{{ scenario.volume_state }}"
+    recovery_state_attachments: "{{ scenario.attachments }}"
+    recovered_state_assessment:
+      status: "{{ scenario.recovery_status }}"
+    recovered_root_volume_id: "vol-0123456789abcdef0"
+    recovered_instance_id: "i-0123456789abcdef0"
+    recovered_helper_instance_id: "i-0abcdef0123456789"
+
+- name: Execute actual recovery-phase classification
+  ansible.builtin.include_role:
+    name: ire_platform.aws.recovered_linux_offline
+    tasks_from: recovery_phase.yml
+
+- name: Verify expected recovery phase
+  ansible.builtin.assert:
+    that:
+      - recovered_attachment_phase_assessment.phase == scenario.expected
+    fail_msg: >-
+      Scenario {{ scenario.name }} failed.
+      Expected {{ scenario.expected }},
+      received {{ recovered_attachment_phase_assessment.phase }}.
+    success_msg: >-
+      PASS: {{ scenario.name }} ->
+      {{ recovered_attachment_phase_assessment.phase }}
