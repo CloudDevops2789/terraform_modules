@@ -1,0 +1,38 @@
+---
+- name: Require explicit helper execution authorization
+  ansible.builtin.assert:
+    that:
+      - recovered_ssm_run_check_approved | default(false) | bool
+      - recovered_helper_identity_validation.status == 'HelperIdentityValidated'
+      - recovered_helper_ssm_validation.status == 'HelperSSMOnline'
+    fail_msg: >-
+      Helper Run Command requires approval, validated helper
+      identity, and confirmed SSM Online status.
+
+- name: Execute non-destructive Linux privilege check
+  ire_platform.aws.ssm_helper_run_check:
+    instance_id: "{{ recovered_helper_instance_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_helper_run_result
+
+- name: Require successful privileged command execution
+  ansible.builtin.assert:
+    that:
+      - recovered_helper_run_result.verified | bool
+      - recovered_helper_run_result.status == 'Success'
+      - recovered_helper_run_result.effective_user == 'root'
+      - recovered_helper_run_result.operating_system == 'Linux'
+    fail_msg: >-
+      SSM command execution or root privilege validation failed.
+
+- name: Publish helper command verification
+  ansible.builtin.set_fact:
+    recovered_helper_run_validation:
+      instance_id: "{{ recovered_helper_instance_id }}"
+      command_id: "{{ recovered_helper_run_result.command_id }}"
+      status: HelperRunCommandVerified
+      privileged_execution: true
+      changes_performed: false

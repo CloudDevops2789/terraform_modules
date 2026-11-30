@@ -38,3 +38,15 @@
           recovered_state_assessment: "{{ recovered_state_assessment }}"
           recovered_helper_identity_validation: "{{ recovered_helper_identity_validation }}"
           recovered_safety_validation: "{{ recovered_safety_validation }}"
+
+    - name: Verify helper privileged Run Command when approved
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: helper_ssm_run_check.yml
+      when: recovered_ssm_run_check_approved | default(false) | bool
+
+    - name: Publish helper execution validation when performed
+      ansible.builtin.set_stats:
+        data:
+          recovered_helper_run_validation: "{{ recovered_helper_run_validation }}"
+      when: recovered_helper_run_validation is defined
