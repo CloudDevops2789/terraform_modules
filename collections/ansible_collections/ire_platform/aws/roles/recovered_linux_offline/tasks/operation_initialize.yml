@@ -59,6 +59,9 @@
       Inspect the existing operation before retrying.
       No existing record will be overwritten.
 
+- name: Acquire target ownership before creating operation record
+  ansible.builtin.include_tasks: operation_claim.yml
+
 - name: Create protected initial recovery operation record
   ire_platform.aws.recovery_operation_record:
     action: create
@@ -80,6 +83,9 @@
       - recovered_operation_creation.key | length > 0
     fail_msg: >-
       Durable recovery operation initialization was not confirmed.
+
+- name: Verify durable operation and target ownership records
+  ansible.builtin.include_tasks: operation_verify.yml
 
 - name: Publish recovery operation initialization
   ansible.builtin.set_stats:

@@ -1,0 +1,47 @@
+---
+- name: Check existing recovery target claim
+  ire_platform.aws.recovery_target_claim:
+    action: read
+    bucket: "{{ recovered_operation_bucket }}"
+    instance_id: "{{ recovered_instance_id }}"
+    operation_id: "{{ recovered_operation_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_existing_target_claim
+  changed_when: false
+  no_log: true
+
+- name: Require unclaimed recovery target
+  ansible.builtin.assert:
+    that:
+      - not recovered_existing_target_claim.exists
+    fail_msg: >-
+      The recovered EC2 already has an ownership claim.
+      Inspect the existing operation before proceeding.
+      Do not automatically replace or release the claim.
+
+- name: Acquire exclusive recovery target claim
+  ire_platform.aws.recovery_target_claim:
+    action: claim
+    bucket: "{{ recovered_operation_bucket }}"
+    instance_id: "{{ recovered_instance_id }}"
+    operation_id: "{{ recovered_operation_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_target_claim_creation
+  no_log: true
+
+- name: Require confirmed target ownership
+  ansible.builtin.assert:
+    that:
+      - recovered_target_claim_creation.exists | bool
+      - recovered_target_claim_creation.status == 'ClaimAcquired'
+      - recovered_target_claim_creation.claim.operation_id == recovered_operation_id
+      - recovered_target_claim_creation.claim.target_instance_id == recovered_instance_id
+    fail_msg: >-
+      Exclusive recovery target ownership was not confirmed.
+      No EC2 or EBS operation is authorized.

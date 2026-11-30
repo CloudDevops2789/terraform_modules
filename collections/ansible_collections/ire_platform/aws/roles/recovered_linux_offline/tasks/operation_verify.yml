@@ -1,0 +1,51 @@
+---
+- name: Read persisted recovery operation
+  ire_platform.aws.recovery_operation_record:
+    action: read
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_persisted_operation
+  changed_when: false
+  no_log: true
+
+- name: Read persisted target ownership claim
+  ire_platform.aws.recovery_target_claim:
+    action: read
+    bucket: "{{ recovered_operation_bucket }}"
+    instance_id: "{{ recovered_instance_id }}"
+    operation_id: "{{ recovered_operation_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_persisted_claim
+  changed_when: false
+  no_log: true
+
+- name: Require consistent durable recovery identity
+  ansible.builtin.assert:
+    that:
+      - recovered_persisted_operation.exists | bool
+      - recovered_persisted_claim.exists | bool
+      - recovered_persisted_operation.record == recovered_initial_operation_record
+      - recovered_persisted_claim.claim.operation_id == recovered_operation_id
+      - recovered_persisted_claim.claim.target_instance_id == recovered_instance_id
+      - recovered_persisted_claim.claim.status == 'Claimed'
+    fail_msg: >-
+      Persisted operation record and EC2 ownership claim
+      are missing or inconsistent. Manual reconciliation
+      is required before any EC2 or EBS modification.
+
+- name: Publish durable ownership validation
+  ansible.builtin.set_fact:
+    recovered_operation_persistence:
+      operation_id: "{{ recovered_operation_id }}"
+      operation_key: "{{ recovered_persisted_operation.key }}"
+      claim_key: "{{ recovered_persisted_claim.key }}"
+      status: OperationPersistenceVerified
+      ec2_operations_performed: false
+      ebs_operations_performed: false
