@@ -7,3 +7,6 @@
   when:
     - recovered_helper_instance_id is defined
     - recovered_helper_instance_id | string | length > 0
+
+- name: Assess recovery snapshot
+  ansible.builtin.include_tasks: snapshot.yml
