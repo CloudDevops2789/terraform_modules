@@ -1,0 +1,30 @@
+---
+- name: Inspect helper registration and SSM availability
+  ire_platform.aws.ssm_managed_node_info:
+    instance_id: "{{ recovered_helper_instance_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_helper_ssm_status
+  changed_when: false
+  no_log: true
+
+- name: Require registered and online recovery helper
+  ansible.builtin.assert:
+    that:
+      - recovered_helper_ssm_status.registered | bool
+      - recovered_helper_ssm_status.online | bool
+      - recovered_helper_ssm_status.ping_status == 'Online'
+    fail_msg: >-
+      Recovery helper is not registered or Online in Systems Manager.
+      Offline EBS operations are prohibited.
+
+- name: Publish helper SSM status
+  ansible.builtin.set_fact:
+    recovered_helper_ssm_validation:
+      instance_id: "{{ recovered_helper_instance_id }}"
+      ping_status: "{{ recovered_helper_ssm_status.ping_status }}"
+      status: HelperSSMOnline
+      run_command_verified: false
+      changes_performed: false
