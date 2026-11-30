@@ -1,0 +1,151 @@
+---
+- name: Validate snapshot creation authorization
+  ansible.builtin.assert:
+    that:
+      - recovered_snapshot_apply | default(false) | bool
+      - recovered_snapshot_approved | default(false) | bool
+      - recovered_operation_id is defined
+      - recovered_operation_id | string is match('^[A-Za-z0-9_-]{8,64}$')
+      - recovered_rollback_snapshot_id | default('') | length == 0
+    fail_msg: >-
+      Snapshot creation requires explicit approval, a stable
+      recovery operation ID, and no supplied rollback snapshot.
+
+- name: Rediscover target immediately before snapshot creation
+  amazon.aws.ec2_instance_info:
+    instance_ids:
+      - "{{ recovered_instance_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_snapshot_target
+  changed_when: false
+  no_log: true
+
+- name: Verify root disk ownership has not changed
+  ansible.builtin.assert:
+    that:
+      - recovered_snapshot_target.instances | length == 1
+      - recovered_snapshot_target.instances[0].vpc_id == recovered_expected_vpc_id
+      - recovered_snapshot_target.instances[0].state.name in ['running', 'stopped']
+      - >-
+        (
+          recovered_snapshot_target.instances[0].block_device_mappings
+          | selectattr('device_name', 'equalto',
+              recovered_offline_preflight.root_device)
+          | map(attribute='ebs.volume_id')
+          | list
+        ) == [recovered_offline_preflight.root_volume_id]
+    fail_msg: >-
+      Recovery target or root disk changed since preflight.
+      Snapshot creation is prohibited.
+
+- name: Refresh snapshots immediately before creation
+  amazon.aws.ec2_snapshot_info:
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+    filters:
+      volume-id: "{{ recovered_offline_preflight.root_volume_id }}"
+  register: recovered_latest_snapshots
+  changed_when: false
+  no_log: true
+
+- name: Find snapshots for this recovery operation
+  ansible.builtin.set_fact:
+    recovered_operation_snapshots: >-
+      {{
+        recovered_latest_snapshots.snapshots
+        | selectattr('tags', 'defined')
+        | selectattr('tags.RecoveryOperationId', 'defined')
+        | selectattr('tags.RecoveryOperationId', 'equalto',
+            recovered_operation_id)
+        | list
+      }}
+
+- name: Prevent ambiguous recovery snapshots
+  ansible.builtin.assert:
+    that:
+      - recovered_operation_snapshots | length <= 1
+    fail_msg: >-
+      Multiple snapshots match this recovery operation.
+      Manual investigation is required.
+
+- name: Reuse an existing completed operation snapshot
+  ansible.builtin.set_fact:
+    recovered_created_snapshot_id: "{{ recovered_operation_snapshots[0].snapshot_id }}"
+  when:
+    - recovered_operation_snapshots | length == 1
+    - recovered_operation_snapshots[0].state == 'completed'
+
+- name: Reject an incomplete or failed existing snapshot
+  ansible.builtin.assert:
+    that:
+      - recovered_operation_snapshots[0].state == 'completed'
+    fail_msg: >-
+      An existing snapshot is pending or failed.
+      Do not create another snapshot for this operation.
+  when: recovered_operation_snapshots | length == 1
+
+- name: Create approved rollback snapshot
+  amazon.aws.ec2_snapshot:
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+    volume_id: "{{ recovered_offline_preflight.root_volume_id }}"
+    description: >-
+      IRE offline SSM recovery rollback:
+      {{ recovered_operation_id }}
+    snapshot_tags:
+      Name: "ire-ssm-rollback-{{ recovered_operation_id }}"
+      Purpose: "OfflineSSMRecoveryRollback"
+      RecoveryOperationId: "{{ recovered_operation_id }}"
+      RecoveryInstanceId: "{{ recovered_instance_id }}"
+    state: present
+    wait: true
+    wait_timeout: 1800
+  register: recovered_snapshot_creation
+  when: recovered_operation_snapshots | length == 0
+
+- name: Record newly created snapshot
+  ansible.builtin.set_fact:
+    recovered_created_snapshot_id: "{{ recovered_snapshot_creation.snapshot_id }}"
+  when: recovered_snapshot_creation is changed
+
+- name: Verify selected snapshot is completed
+  amazon.aws.ec2_snapshot_info:
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+    snapshot_ids:
+      - "{{ recovered_created_snapshot_id }}"
+  register: recovered_verified_snapshot
+  changed_when: false
+  no_log: true
+
+- name: Require completed snapshot for correct root volume
+  ansible.builtin.assert:
+    that:
+      - recovered_verified_snapshot.snapshots | length == 1
+      - recovered_verified_snapshot.snapshots[0].state == 'completed'
+      - recovered_verified_snapshot.snapshots[0].volume_id == recovered_offline_preflight.root_volume_id
+    fail_msg: >-
+      Rollback snapshot verification failed.
+      No offline disk operations may proceed.
+
+- name: Publish rollback snapshot reference
+  ansible.builtin.set_fact:
+    recovered_snapshot_assessment:
+      root_volume_id: "{{ recovered_offline_preflight.root_volume_id }}"
+      snapshot_id: "{{ recovered_created_snapshot_id }}"
+      recovery_operation_id: "{{ recovered_operation_id }}"
+      status: RollbackSnapshotValidated
+      changes_performed: "{{ recovered_snapshot_creation is changed }}"
+
+- name: Display rollback snapshot reference
+  ansible.builtin.debug:
+    var: recovered_snapshot_assessment

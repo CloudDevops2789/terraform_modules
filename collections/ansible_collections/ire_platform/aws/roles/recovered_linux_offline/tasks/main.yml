@@ -10,3 +10,7 @@
 
 - name: Assess recovery snapshot
   ansible.builtin.include_tasks: snapshot.yml
+
+- name: Create approved rollback snapshot when requested
+  ansible.builtin.include_tasks: snapshot_create.yml
+  when: recovered_snapshot_apply | default(false) | bool
