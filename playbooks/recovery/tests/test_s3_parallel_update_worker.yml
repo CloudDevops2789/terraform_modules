@@ -1,0 +1,36 @@
+---
+- name: Attempt concurrent S3 recovery-state update
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    test_credentials: >-
+      {{
+        lookup('pipe', 'aws configure export-credentials --format process')
+        | from_json
+      }}
+
+  tasks:
+    - name: Attempt Prepared to StopRequested transition
+      ire_platform.aws.recovery_operation_update:
+        bucket: "{{ lookup('env', 'IRE_TEST_BUCKET') }}"
+        prefix: "{{ lookup('env', 'IRE_TEST_PREFIX') }}"
+        operation_id: "{{ lookup('env', 'IRE_TEST_OPERATION_ID') }}"
+        expected_etag: "{{ lookup('env', 'IRE_TEST_EXPECTED_ETAG') }}"
+        expected_phase: Prepared
+        next_phase: StopRequested
+        region: us-east-1
+        access_key: "{{ test_credentials.AccessKeyId }}"
+        secret_key: "{{ test_credentials.SecretAccessKey }}"
+        session_token: "{{ test_credentials.SessionToken | default('') }}"
+      register: update_result
+      no_log: true
+
+    - name: Verify successful conditional transition
+      ansible.builtin.assert:
+        that:
+          - update_result.status == 'Updated'
+          - update_result.phase == 'StopRequested'
+          - update_result.etag | length > 0
+        success_msg: "PASS - Conditional update accepted"
