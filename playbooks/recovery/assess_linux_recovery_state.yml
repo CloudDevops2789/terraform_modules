@@ -17,7 +17,13 @@
         name: ire_platform.aws.recovered_linux_offline
         tasks_from: recovery_state.yml
 
+    - name: Classify root-volume attachment phase
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: recovery_phase.yml
+
     - name: Publish recovery state to AAP
       ansible.builtin.set_stats:
         data:
           recovered_state_assessment: "{{ recovered_state_assessment }}"
+          recovered_attachment_phase_assessment: "{{ recovered_attachment_phase_assessment }}"

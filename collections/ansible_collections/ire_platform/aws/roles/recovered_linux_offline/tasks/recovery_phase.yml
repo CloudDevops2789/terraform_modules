@@ -1,0 +1,49 @@
+---
+- name: Require recovery-state discovery
+  ansible.builtin.assert:
+    that:
+      - recovery_state_volume is defined
+      - recovery_state_target is defined
+      - recovery_state_attachments is defined
+      - recovered_state_assessment is defined
+    fail_msg: Recovery-state discovery must complete first.
+
+- name: Classify exact root-volume attachment phase
+  ansible.builtin.set_fact:
+    recovered_attachment_phase: >-
+      {% set attachments = recovery_state_attachments %}
+      {% set target_state = recovery_state_target.instances[0].state.name %}
+      {% if recovered_state_assessment.status == 'ReadyForRecovery'
+            and target_state == 'running' %}
+      TargetRunning
+      {% elif recovered_state_assessment.status == 'ReadyForRecovery'
+              and target_state == 'stopped' %}
+      TargetStopped
+      {% elif recovered_state_assessment.status == 'RecoveryResumeRequired'
+              and recovery_state_volume.status == 'available'
+              and attachments | length == 0 %}
+      DetachedAvailable
+      {% elif recovered_state_assessment.status == 'RecoveryResumeRequired'
+              and recovery_state_volume.status == 'in-use'
+              and attachments | length == 1
+              and recovered_helper_instance_id | default('') | length > 0
+              and attachments[0].instance_id == recovered_helper_instance_id
+              and attachments[0].status == 'attached' %}
+      HelperAttached
+      {% else %}
+      ManualInterventionRequired
+      {% endif %}
+
+- name: Publish precise recovery phase
+  ansible.builtin.set_fact:
+    recovered_attachment_phase_assessment:
+      phase: "{{ recovered_attachment_phase | trim }}"
+      target_state: "{{ recovery_state_target.instances[0].state.name }}"
+      volume_id: "{{ recovered_root_volume_id }}"
+      volume_state: "{{ recovery_state_volume.status }}"
+      status: "{{ recovered_state_assessment.status }}"
+      changes_performed: false
+
+- name: Display precise recovery phase
+  ansible.builtin.debug:
+    var: recovered_attachment_phase_assessment
