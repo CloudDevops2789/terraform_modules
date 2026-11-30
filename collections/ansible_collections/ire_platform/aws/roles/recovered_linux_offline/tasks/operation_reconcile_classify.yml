@@ -1,0 +1,44 @@
+- name: Classify recovery persistence state
+  ansible.builtin.set_fact:
+    reconcile_status: >-
+      {% if not reconcile_operation.exists
+            and not reconcile_claim.exists %}
+      FreshInitializationPossible
+      {% elif not reconcile_operation.exists
+              and reconcile_claim.exists
+              and reconcile_claim.claim.operation_id == recovered_operation_id %}
+      PartialInitialization
+      {% elif reconcile_operation.exists
+              and not reconcile_claim.exists %}
+      OrphanedOperationRecord
+      {% elif reconcile_claim.exists
+              and reconcile_claim.claim.operation_id != recovered_operation_id %}
+      OwnershipConflict
+      {% elif reconcile_operation.exists
+              and reconcile_claim.exists
+              and reconcile_operation.record.operation_id == recovered_operation_id
+              and reconcile_operation.record.target_instance_id == recovered_instance_id
+              and reconcile_claim.claim.operation_id == recovered_operation_id
+              and reconcile_claim.claim.target_instance_id == recovered_instance_id
+              and reconcile_claim.claim.status == 'Claimed'
+              and reconcile_operation.record.phase == 'Prepared' %}
+      ExistingOperationVerified
+      {% else %}
+      ManualInterventionRequired
+      {% endif %}
+
+- name: Publish read-only reconciliation result
+  ansible.builtin.set_fact:
+    recovered_operation_reconciliation:
+      operation_id: "{{ recovered_operation_id }}"
+      target_instance_id: "{{ recovered_instance_id }}"
+      operation_record_exists: "{{ reconcile_operation.exists | bool }}"
+      target_claim_exists: "{{ reconcile_claim.exists | bool }}"
+      operation_key: "{{ reconcile_operation.key }}"
+      claim_key: "{{ reconcile_claim.key }}"
+      status: "{{ reconcile_status | trim }}"
+      changes_performed: false
+
+- name: Display reconciliation result
+  ansible.builtin.debug:
+    var: recovered_operation_reconciliation

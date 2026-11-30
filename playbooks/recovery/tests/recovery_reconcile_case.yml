@@ -1,0 +1,35 @@
+---
+- name: Simulate persisted S3 responses
+  ansible.builtin.set_fact:
+    reconcile_operation:
+      exists: "{{ scenario.operation_exists }}"
+      key: "ire/recovery-operations/test-operation.json"
+      record:
+        operation_id: "{{ scenario.record_operation | default('test-operation') }}"
+        target_instance_id: "{{ scenario.record_target | default('i-0123456789abcdef0') }}"
+        phase: "{{ scenario.record_phase | default('Prepared') }}"
+    reconcile_claim:
+      exists: "{{ scenario.claim_exists }}"
+      key: "ire/recovery-operations/claims/test-target.json"
+      claim:
+        operation_id: "{{ scenario.claim_operation | default('test-operation') }}"
+        target_instance_id: "{{ scenario.claim_target | default('i-0123456789abcdef0') }}"
+        status: "{{ scenario.claim_status | default('Claimed') }}"
+    recovered_operation_id: test-operation
+    recovered_instance_id: i-0123456789abcdef0
+
+- name: Execute production reconciliation classification
+  ansible.builtin.include_role:
+    name: ire_platform.aws.recovered_linux_offline
+    tasks_from: operation_reconcile_classify.yml
+
+- name: Assert expected reconciliation result
+  ansible.builtin.assert:
+    that:
+      - recovered_operation_reconciliation.status == scenario.expected
+    fail_msg: >-
+      {{ scenario.name }} expected {{ scenario.expected }},
+      received {{ recovered_operation_reconciliation.status }}.
+    success_msg: >-
+      PASS: {{ scenario.name }} ->
+      {{ recovered_operation_reconciliation.status }}

@@ -1,0 +1,53 @@
+---
+- name: Test IRE recovery persistence reconciliation
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    scenarios:
+      - name: No operation or claim
+        operation_exists: false
+        claim_exists: false
+        expected: FreshInitializationPossible
+
+      - name: Claim exists but record missing
+        operation_exists: false
+        claim_exists: true
+        expected: PartialInitialization
+
+      - name: Matching record and claim
+        operation_exists: true
+        claim_exists: true
+        expected: ExistingOperationVerified
+
+      - name: Operation exists but claim missing
+        operation_exists: true
+        claim_exists: false
+        expected: OrphanedOperationRecord
+
+      - name: Target claimed by another operation
+        operation_exists: false
+        claim_exists: true
+        claim_operation: another-operation
+        expected: OwnershipConflict
+
+      - name: Conflicting target identity
+        operation_exists: true
+        claim_exists: true
+        claim_target: i-09999999999999999
+        expected: ManualInterventionRequired
+
+      - name: Unexpected operation phase
+        operation_exists: true
+        claim_exists: true
+        record_phase: Detached
+        expected: ManualInterventionRequired
+
+  tasks:
+    - name: Exercise all reconciliation scenarios
+      ansible.builtin.include_tasks: recovery_reconcile_case.yml
+      loop: "{{ scenarios }}"
+      loop_control:
+        loop_var: scenario
+        label: "{{ scenario.name }}"

@@ -1,0 +1,23 @@
+---
+- name: Reconcile persisted Linux recovery operation
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  pre_tasks:
+    - name: Assume approved IRE AWS role
+      ansible.builtin.include_role:
+        name: ire_platform.aws.assume_role
+      vars:
+        assume_role_application_name: "ire-recovered-ssm"
+
+  tasks:
+    - name: Reconcile recovery operation and target claim
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: operation_reconcile.yml
+
+    - name: Publish reconciliation result to AAP
+      ansible.builtin.set_stats:
+        data:
+          recovered_operation_reconciliation: "{{ recovered_operation_reconciliation }}"
