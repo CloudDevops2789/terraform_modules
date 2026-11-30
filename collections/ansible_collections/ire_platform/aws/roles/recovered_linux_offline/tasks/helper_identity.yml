@@ -1,0 +1,64 @@
+---
+- name: Validate approved helper configuration
+  ansible.builtin.assert:
+    that:
+      - recovered_helper_instance_id is defined
+      - recovered_helper_instance_id is match('^i-[0-9a-fA-F]{8,17}$')
+      - recovered_helper_instance_id != recovered_instance_id
+      - recovered_approved_helper_vpc_ids is defined
+      - recovered_approved_helper_vpc_ids | length > 0
+      - recovered_state_assessment is defined
+      - recovery_state_target is defined
+      - recovery_state_volume is defined
+    fail_msg: >-
+      Helper identity, approved VPC list, and recovery-state
+      assessment are required before continuing.
+
+- name: Discover designated recovery helper
+  amazon.aws.ec2_instance_info:
+    instance_ids:
+      - "{{ recovered_helper_instance_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_helper_identity_info
+  changed_when: false
+  no_log: true
+
+- name: Require one approved running helper
+  ansible.builtin.assert:
+    that:
+      - recovered_helper_identity_info.instances | length == 1
+    fail_msg: >-
+      Designated recovery helper was not found uniquely.
+
+- name: Capture helper metadata
+  ansible.builtin.set_fact:
+    recovered_helper_identity: "{{ recovered_helper_identity_info.instances[0] }}"
+
+- name: Validate helper placement and lifecycle
+  ansible.builtin.assert:
+    that:
+      - recovered_helper_identity.instance_id == recovered_helper_instance_id
+      - recovered_helper_identity.state.name == 'running'
+      - recovered_helper_identity.vpc_id in recovered_approved_helper_vpc_ids
+      - recovered_helper_identity.placement.availability_zone == recovery_state_volume.zone
+      - recovered_helper_identity.placement.availability_zone == recovery_state_target.instances[0].placement.availability_zone
+    fail_msg: >-
+      Helper is not running, is outside the approved VPCs,
+      or is in a different Availability Zone.
+
+- name: Publish validated helper identity
+  ansible.builtin.set_fact:
+    recovered_helper_identity_validation:
+      instance_id: "{{ recovered_helper_instance_id }}"
+      vpc_id: "{{ recovered_helper_identity.vpc_id }}"
+      availability_zone: "{{ recovered_helper_identity.placement.availability_zone }}"
+      status: HelperIdentityValidated
+      ssm_connectivity_verified: false
+      changes_performed: false
+
+- name: Display validated helper identity
+  ansible.builtin.debug:
+    var: recovered_helper_identity_validation

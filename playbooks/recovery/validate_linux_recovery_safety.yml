@@ -17,6 +17,11 @@
         name: ire_platform.aws.recovered_linux_offline
         tasks_from: recovery_state.yml
 
+    - name: Validate designated recovery helper
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: helper_identity.yml
+
     - name: Validate recovery authorization and snapshot
       ansible.builtin.include_role:
         name: ire_platform.aws.recovered_linux_offline
@@ -25,4 +30,6 @@
     - name: Publish validated recovery contract
       ansible.builtin.set_stats:
         data:
+          recovered_state_assessment: "{{ recovered_state_assessment }}"
+          recovered_helper_identity_validation: "{{ recovered_helper_identity_validation }}"
           recovered_safety_validation: "{{ recovered_safety_validation }}"
