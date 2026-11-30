@@ -1,0 +1,54 @@
+---
+- name: Discover recovered root EBS volume
+  amazon.aws.ec2_vol_info:
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+    filters:
+      volume-id: "{{ recovered_offline_preflight.root_volume_id }}"
+  register: recovered_root_volume_info
+  changed_when: false
+  no_log: true
+
+- name: Require exactly one root EBS volume
+  ansible.builtin.assert:
+    that:
+      - recovered_root_volume_info.volumes | length == 1
+    fail_msg: >-
+      Expected root EBS volume was not found uniquely.
+      Recovery is prohibited.
+
+- name: Capture root EBS metadata
+  ansible.builtin.set_fact:
+    recovered_root_volume: "{{ recovered_root_volume_info.volumes[0] }}"
+
+- name: Validate original root EBS ownership
+  ansible.builtin.assert:
+    that:
+      - recovered_root_volume.id == recovered_offline_preflight.root_volume_id
+      - recovered_root_volume.zone == recovered_offline_preflight.availability_zone
+      - recovered_root_volume.status == 'in-use'
+      - recovered_root_volume.attachment_set | length == 1
+      - recovered_root_volume.attachment_set[0].instance_id == recovered_instance_id
+      - recovered_root_volume.attachment_set[0].device == recovered_offline_preflight.root_device
+      - recovered_root_volume.attachment_set[0].status == 'attached'
+    fail_msg: >-
+      Root volume ownership, attachment, or Availability Zone
+      does not match the discovered recovery target.
+      No offline recovery operation is permitted.
+
+- name: Publish root volume validation
+  ansible.builtin.set_fact:
+    recovered_volume_validation:
+      instance_id: "{{ recovered_instance_id }}"
+      volume_id: "{{ recovered_root_volume.id }}"
+      availability_zone: "{{ recovered_root_volume.zone }}"
+      device: "{{ recovered_offline_preflight.root_device }}"
+      attachment_state: attached
+      validation_status: RootVolumeValidated
+      changes_performed: false
+
+- name: Display root volume validation
+  ansible.builtin.debug:
+    var: recovered_volume_validation

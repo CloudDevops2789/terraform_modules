@@ -2,6 +2,9 @@
 - name: Run read-only Linux recovery preflight
   ansible.builtin.import_tasks: preflight.yml
 
+- name: Validate original root EBS ownership
+  ansible.builtin.import_tasks: volume_validation.yml
+
 - name: Validate recovery helper when supplied
   ansible.builtin.include_tasks: helper_validation.yml
   when:
