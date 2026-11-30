@@ -1,0 +1,115 @@
+---
+- name: Validate recovery-state assessment inputs
+  ansible.builtin.assert:
+    that:
+      - recovered_instance_id is match('^i-[0-9a-fA-F]{8,17}$')
+      - recovered_root_volume_id is match('^vol-[0-9a-fA-F]{8,17}$')
+      - recovered_root_device_name is defined
+      - recovered_root_device_name | length > 0
+      - recovered_expected_vpc_id is defined
+      - assume_role_aws_auth is defined
+    fail_msg: >-
+      Recovery-state assessment requires an explicit target,
+      root volume, original device, approved VPC and AWS credentials.
+
+- name: Discover original recovery target
+  amazon.aws.ec2_instance_info:
+    instance_ids:
+      - "{{ recovered_instance_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovery_state_target
+  changed_when: false
+  no_log: true
+
+- name: Validate original recovery target
+  ansible.builtin.assert:
+    that:
+      - recovery_state_target.instances | length == 1
+      - recovery_state_target.instances[0].vpc_id == recovered_expected_vpc_id
+      - recovery_state_target.instances[0].root_device_name == recovered_root_device_name
+      - recovery_state_target.instances[0].state.name in ['running', 'stopped']
+    fail_msg: >-
+      Original recovery target does not match the approved
+      recovery identity or lifecycle state.
+
+- name: Discover recovery root EBS volume
+  amazon.aws.ec2_vol_info:
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+    filters:
+      volume-id: "{{ recovered_root_volume_id }}"
+  register: recovery_state_volume_info
+  changed_when: false
+  no_log: true
+
+- name: Require exactly one recovery volume
+  ansible.builtin.assert:
+    that:
+      - recovery_state_volume_info.volumes | length == 1
+    fail_msg: >-
+      Recovery volume cannot be identified uniquely.
+      Manual investigation is required.
+
+- name: Capture recovery volume state
+  ansible.builtin.set_fact:
+    recovery_state_volume: "{{ recovery_state_volume_info.volumes[0] }}"
+
+- name: Validate recovered volume Availability Zone
+  ansible.builtin.assert:
+    that:
+      - recovery_state_volume.zone == recovery_state_target.instances[0].placement.availability_zone
+    fail_msg: >-
+      Recovery volume Availability Zone does not match
+      the original target. Manual investigation required.
+
+- name: Capture EBS attachments
+  ansible.builtin.set_fact:
+    recovery_state_attachments: "{{ recovery_state_volume.attachment_set | default([]) }}"
+
+- name: Classify recovery state
+  ansible.builtin.set_fact:
+    recovered_lifecycle_state: >-
+      {% if recovery_state_volume.status == 'in-use'
+            and recovery_state_attachments | length == 1
+            and recovery_state_attachments[0].instance_id == recovered_instance_id
+            and recovery_state_attachments[0].device == recovered_root_device_name
+            and recovery_state_attachments[0].status == 'attached' %}
+      ReadyForRecovery
+      {% elif recovery_state_volume.status == 'available'
+              and recovery_state_attachments | length == 0
+              and recovery_state_target.instances[0].state.name == 'stopped' %}
+      RecoveryResumeRequired
+      {% elif recovery_state_volume.status == 'in-use'
+              and recovery_state_attachments | length == 1
+              and recovered_helper_instance_id | default('') | length > 0
+              and recovery_state_attachments[0].instance_id == recovered_helper_instance_id
+              and recovery_state_attachments[0].status == 'attached'
+              and recovery_state_target.instances[0].state.name == 'stopped' %}
+      RecoveryResumeRequired
+      {% else %}
+      ManualInterventionRequired
+      {% endif %}
+
+- name: Publish recovery-state assessment
+  ansible.builtin.set_fact:
+    recovered_state_assessment:
+      target_instance_id: "{{ recovered_instance_id }}"
+      root_volume_id: "{{ recovered_root_volume_id }}"
+      volume_status: "{{ recovery_state_volume.status }}"
+      attachment_instance_id: >-
+        {{
+          recovery_state_attachments[0].instance_id
+          if recovery_state_attachments | length == 1
+          else ''
+        }}
+      status: "{{ recovered_lifecycle_state | trim }}"
+      changes_performed: false
+
+- name: Display recovery-state assessment
+  ansible.builtin.debug:
+    var: recovered_state_assessment
