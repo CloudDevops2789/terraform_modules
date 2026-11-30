@@ -87,3 +87,9 @@
             ssm_command_id: "{{ recovered_helper_run_validation.command_id }}"
             status: FreshRecoveryChecksPassed
             disk_operations_performed: false
+
+    - name: Initialize durable recovery operation when approved
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: operation_initialize.yml
+      when: recovered_operation_initialize_approved | default(false) | bool

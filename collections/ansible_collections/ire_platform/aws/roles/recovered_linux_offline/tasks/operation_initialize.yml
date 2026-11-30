@@ -1,0 +1,95 @@
+---
+- name: Require explicit operation initialization approval
+  ansible.builtin.assert:
+    that:
+      - recovered_operation_initialize_approved | default(false) | bool
+      - recovered_offline_approved | default(false) | bool
+      - recovered_operation_bucket is defined
+      - recovered_operation_bucket | string | length > 2
+      - recovered_operation_id is defined
+      - recovered_operation_id | string is match('^[A-Za-z0-9_-]{8,64}$')
+      - recovered_attachment_phase_assessment.phase in ['TargetRunning', 'TargetStopped']
+      - recovered_state_assessment.status == 'ReadyForRecovery'
+      - recovered_safety_validation.status == 'RecoverySafetyValidated'
+      - recovered_helper_identity_validation.status == 'HelperIdentityValidated'
+      - recovered_helper_ssm_validation.status == 'HelperSSMOnline'
+      - recovered_helper_run_validation.status == 'HelperRunCommandVerified'
+      - recovered_helper_run_validation.privileged_execution | bool
+    fail_msg: >-
+      Recovery initialization requires fresh validated state,
+      successful helper execution, and explicit approval.
+
+- name: Build immutable initial recovery record
+  ansible.builtin.set_fact:
+    recovered_initial_operation_record:
+      schema_version: 1
+      operation_id: "{{ recovered_operation_id }}"
+      phase: Prepared
+      target_instance_id: "{{ recovered_instance_id }}"
+      target_vpc_id: "{{ recovered_expected_vpc_id }}"
+      helper_instance_id: "{{ recovered_helper_instance_id }}"
+      helper_vpc_id: "{{ recovered_helper_identity_validation.vpc_id }}"
+      root_volume_id: "{{ recovered_root_volume_id }}"
+      root_device: "{{ recovered_root_device_name }}"
+      availability_zone: "{{ recovery_state_volume.zone }}"
+      rollback_snapshot_id: "{{ recovered_rollback_snapshot_id }}"
+      original_power_state: "{{ recovery_state_target.instances[0].state.name }}"
+      initial_attachment_phase: "{{ recovered_attachment_phase_assessment.phase }}"
+      helper_ssm_command_id: "{{ recovered_helper_run_validation.command_id }}"
+
+- name: Check whether recovery operation already exists
+  ire_platform.aws.recovery_operation_record:
+    action: read
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_existing_operation
+  changed_when: false
+  no_log: true
+
+- name: Refuse initialization of an existing operation
+  ansible.builtin.assert:
+    that:
+      - not recovered_existing_operation.exists
+    fail_msg: >-
+      Recovery operation already exists in S3.
+      Inspect the existing operation before retrying.
+      No existing record will be overwritten.
+
+- name: Create protected initial recovery operation record
+  ire_platform.aws.recovery_operation_record:
+    action: create
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    record: "{{ recovered_initial_operation_record }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_operation_creation
+  no_log: true
+
+- name: Require successful operation record creation
+  ansible.builtin.assert:
+    that:
+      - recovered_operation_creation.exists | bool
+      - recovered_operation_creation.status == 'Created'
+      - recovered_operation_creation.key | length > 0
+    fail_msg: >-
+      Durable recovery operation initialization was not confirmed.
+
+- name: Publish recovery operation initialization
+  ansible.builtin.set_stats:
+    data:
+      recovered_operation_initialization:
+        operation_id: "{{ recovered_operation_id }}"
+        bucket: "{{ recovered_operation_bucket }}"
+        key: "{{ recovered_operation_creation.key }}"
+        version_id: "{{ recovered_operation_creation.version_id | default('') }}"
+        initial_power_state: "{{ recovered_initial_operation_record.original_power_state }}"
+        status: OperationPrepared
+        ec2_operations_performed: false
+        ebs_operations_performed: false
