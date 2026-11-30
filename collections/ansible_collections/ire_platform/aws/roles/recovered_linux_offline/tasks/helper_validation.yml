@@ -1,0 +1,77 @@
+---
+- name: Validate recovery helper input
+  ansible.builtin.assert:
+    that:
+      - recovered_helper_instance_id is match('^i-[0-9a-fA-F]{8,17}$')
+      - recovered_helper_instance_id != recovered_instance_id
+    fail_msg: >-
+      A valid, separate recovery helper EC2 instance is required.
+
+- name: Discover recovery helper
+  amazon.aws.ec2_instance_info:
+    instance_ids:
+      - "{{ recovered_helper_instance_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_helper_info
+  changed_when: false
+  no_log: true
+
+- name: Validate recovery helper placement and state
+  ansible.builtin.assert:
+    that:
+      - recovered_helper_info.instances | length == 1
+      - recovered_helper_info.instances[0].state.name == 'running'
+      - recovered_helper_info.instances[0].placement.availability_zone == recovered_offline_preflight.availability_zone
+    fail_msg: >-
+      Recovery helper must be running in the same
+      Availability Zone as the recovered root EBS volume.
+
+- name: Check helper SSM connectivity
+  ansible.builtin.command:
+    argv:
+      - aws
+      - ssm
+      - get-connection-status
+      - --region
+      - "{{ assume_role_aws_auth.region }}"
+      - --target
+      - "{{ recovered_helper_instance_id }}"
+      - --query
+      - Status
+      - --output
+      - text
+  environment:
+    AWS_ACCESS_KEY_ID: "{{ assume_role_aws_auth.access_key }}"
+    AWS_SECRET_ACCESS_KEY: "{{ assume_role_aws_auth.secret_key }}"
+    AWS_SESSION_TOKEN: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_helper_ssm_connection
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Require connected SSM recovery helper
+  ansible.builtin.assert:
+    that:
+      - recovered_helper_ssm_connection.rc == 0
+      - recovered_helper_ssm_connection.stdout | trim == 'connected'
+    fail_msg: >-
+      Recovery helper is not connected through SSM,
+      or its SSM connection status could not be queried.
+      Offline EBS operations are prohibited.
+
+- name: Publish helper validation
+  ansible.builtin.set_fact:
+    recovered_helper_validation:
+      instance_id: "{{ recovered_helper_instance_id }}"
+      availability_zone: "{{ recovered_offline_preflight.availability_zone }}"
+      state: running
+      ssm_connection: connected
+      status: HelperValidated
+      changes_performed: false
+
+- name: Display helper validation result
+  ansible.builtin.debug:
+    var: recovered_helper_validation

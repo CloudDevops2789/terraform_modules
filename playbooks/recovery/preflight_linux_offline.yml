@@ -1,0 +1,22 @@
+---
+- name: Assess restored Linux EC2 for offline SSM recovery
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  pre_tasks:
+    - name: Assume approved IRE AWS role
+      ansible.builtin.include_role:
+        name: ire_platform.aws.assume_role
+      vars:
+        assume_role_application_name: "ire-recovered-ssm"
+
+  tasks:
+    - name: Run offline recovery preflight
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+
+    - name: Publish recovery preflight to AAP
+      ansible.builtin.set_stats:
+        data:
+          recovered_offline_preflight: "{{ recovered_offline_preflight }}"

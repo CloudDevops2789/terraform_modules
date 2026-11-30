@@ -1,0 +1,78 @@
+---
+- name: Validate offline recovery preflight inputs
+  ansible.builtin.assert:
+    that:
+      - recovered_instance_id is defined
+      - recovered_instance_id is match('^i-[0-9a-fA-F]{8,17}$')
+      - recovered_expected_vpc_id is defined
+      - recovered_expected_vpc_id is match('^vpc-[0-9a-fA-F]{8,17}$')
+      - assume_role_aws_auth is defined
+    fail_msg: >-
+      An approved EC2 instance ID, expected IRE VPC ID,
+      and assumed AWS credentials are required.
+
+- name: Discover recovery target EC2
+  amazon.aws.ec2_instance_info:
+    instance_ids:
+      - "{{ recovered_instance_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_offline_instance_info
+  changed_when: false
+  no_log: true
+
+- name: Validate recovery target identity
+  ansible.builtin.assert:
+    that:
+      - recovered_offline_instance_info.instances | length == 1
+      - recovered_offline_instance_info.instances[0].vpc_id == recovered_expected_vpc_id
+      - recovered_offline_instance_info.instances[0].root_device_type == 'ebs'
+      - recovered_offline_instance_info.instances[0].state.name in ['running', 'stopped']
+    fail_msg: >-
+      The recovery target must be an existing EBS-backed
+      EC2 instance in the approved IRE VPC.
+
+- name: Capture recovery target metadata
+  ansible.builtin.set_fact:
+    recovered_offline_target: "{{ recovered_offline_instance_info.instances[0] }}"
+
+- name: Identify root EBS attachment
+  ansible.builtin.set_fact:
+    recovered_offline_root_mappings: >-
+      {{
+        recovered_offline_target.block_device_mappings
+        | selectattr(
+            'device_name',
+            'equalto',
+            recovered_offline_target.root_device_name
+          )
+        | list
+      }}
+
+- name: Validate root EBS attachment
+  ansible.builtin.assert:
+    that:
+      - recovered_offline_root_mappings | length == 1
+      - recovered_offline_root_mappings[0].ebs is defined
+      - recovered_offline_root_mappings[0].ebs.volume_id is defined
+    fail_msg: >-
+      Unable to identify a unique EBS root volume.
+      Recovery operations are prohibited.
+
+- name: Publish read-only recovery preflight result
+  ansible.builtin.set_fact:
+    recovered_offline_preflight:
+      instance_id: "{{ recovered_instance_id }}"
+      vpc_id: "{{ recovered_offline_target.vpc_id }}"
+      availability_zone: "{{ recovered_offline_target.placement.availability_zone }}"
+      instance_state: "{{ recovered_offline_target.state.name }}"
+      root_device: "{{ recovered_offline_target.root_device_name }}"
+      root_volume_id: "{{ recovered_offline_root_mappings[0].ebs.volume_id }}"
+      status: "PreflightPassed"
+      changes_performed: false
+
+- name: Display recovery preflight summary
+  ansible.builtin.debug:
+    var: recovered_offline_preflight

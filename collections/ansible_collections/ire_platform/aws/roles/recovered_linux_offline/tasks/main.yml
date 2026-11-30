@@ -1,0 +1,9 @@
+---
+- name: Run read-only Linux recovery preflight
+  ansible.builtin.import_tasks: preflight.yml
+
+- name: Validate recovery helper when supplied
+  ansible.builtin.include_tasks: helper_validation.yml
+  when:
+    - recovered_helper_instance_id is defined
+    - recovered_helper_instance_id | string | length > 0
