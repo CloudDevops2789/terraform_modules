@@ -1,0 +1,26 @@
+---
+- name: Validate rollback snapshot identity and completion
+  ansible.builtin.assert:
+    that:
+      - recovered_safety_snapshot.snapshots | length == 1
+      - recovered_safety_snapshot.snapshots[0].snapshot_id ==
+        recovered_rollback_snapshot_id
+      - recovered_safety_snapshot.snapshots[0].volume_id ==
+        recovered_root_volume_id
+      - recovered_safety_snapshot.snapshots[0].state == 'completed'
+      - recovered_safety_snapshot.snapshots[0].owner_id | string ==
+        recovered_safety_caller.account | string
+      - recovered_safety_snapshot.snapshots[0].encrypted | bool
+    fail_msg: >-
+      Rollback snapshot identity, account ownership,
+      encryption or completion validation failed.
+
+- name: Require approved rollback snapshot ownership
+  ansible.builtin.assert:
+    that:
+      - recovered_safety_snapshot.snapshots[0].get("tags", {}).get("RecoveryOperationId", "") == recovered_operation_id
+      - recovered_safety_snapshot.snapshots[0].get("tags", {}).get("RecoveryInstanceId", "") == recovered_instance_id
+      - recovered_safety_snapshot.snapshots[0].get("tags", {}).get("Purpose", "") == "OfflineSSMRecoveryRollback"
+    fail_msg: >-
+      Rollback snapshot is missing required recovery identity
+      tags or belongs to another recovery operation.

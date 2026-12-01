@@ -1,0 +1,43 @@
+---
+- name: Prepare synthetic snapshot metadata
+  ansible.builtin.set_fact:
+    recovered_operation_id: irelabssm190-001
+    recovered_instance_id: i-07020e4d0af6d0a84
+    recovered_root_volume_id: vol-0255db6b74a3f1764
+    recovered_rollback_snapshot_id: snap-0d0f79d7888b349f7
+    recovered_safety_caller:
+      account: "781436988948"
+    recovered_safety_snapshot:
+      snapshots:
+        - snapshot_id: snap-0d0f79d7888b349f7
+          owner_id: "{{ scenario.owner | default('781436988948') }}"
+          volume_id: "{{ scenario.volume | default('vol-0255db6b74a3f1764') }}"
+          state: completed
+          encrypted: "{{ scenario.encrypted | default(true) }}"
+          tags:
+            RecoveryOperationId: "{{ scenario.operation_tag | default('irelabssm190-001') }}"
+            RecoveryInstanceId: i-07020e4d0af6d0a84
+            Purpose: OfflineSSMRecoveryRollback
+
+- name: Exercise production snapshot assertions
+  block:
+    - name: Execute snapshot validation
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: recovery_snapshot_assertions.yml
+
+    - name: Require expected acceptance
+      ansible.builtin.assert:
+        that:
+          - scenario.expected == 'accepted'
+        success_msg: "PASS - {{ scenario.name }} accepted"
+
+  rescue:
+    - name: Require intended snapshot validation failure
+      ansible.builtin.assert:
+        that:
+          - scenario.expected == 'rejected'
+          - ansible_failed_result is defined
+          - ansible_failed_result.assertion is defined
+          - scenario.failed_field in ansible_failed_result.assertion
+        success_msg: "PASS - {{ scenario.name }} correctly rejected"

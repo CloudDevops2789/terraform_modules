@@ -1,0 +1,38 @@
+---
+- name: Test production rollback snapshot safety assertions
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    scenarios:
+      - name: Valid encrypted snapshot
+        expected: accepted
+
+      - name: Wrong AWS snapshot owner
+        owner: "999999999999"
+        expected: rejected
+        failed_field: owner_id
+
+      - name: Unencrypted rollback snapshot
+        encrypted: false
+        expected: rejected
+        failed_field: encrypted
+
+      - name: Incorrect source EBS volume
+        volume: vol-09999999999999999
+        expected: rejected
+        failed_field: volume_id
+
+      - name: Incorrect recovery operation tag
+        operation_tag: wrong-operation
+        expected: rejected
+        failed_field: RecoveryOperationId
+
+  tasks:
+    - name: Exercise snapshot safety scenarios
+      ansible.builtin.include_tasks: snapshot_safety_negative_case.yml
+      loop: "{{ scenarios }}"
+      loop_control:
+        loop_var: scenario
+        label: "{{ scenario.name }}"

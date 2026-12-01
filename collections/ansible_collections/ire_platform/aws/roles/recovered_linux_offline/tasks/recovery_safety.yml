@@ -18,6 +18,23 @@
       operation ID, a separate helper, a rollback snapshot,
       and a recognized recovery state.
 
+- name: Identify approved recovery AWS account
+  amazon.aws.aws_caller_info:
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_safety_caller
+  changed_when: false
+  no_log: true
+
+- name: Validate recovery account identity
+  ansible.builtin.assert:
+    that:
+      - recovered_safety_caller.account is defined
+      - recovered_safety_caller.account | string is match('^[0-9]{12}$')
+    fail_msg: Approved recovery AWS account could not be established.
+
 - name: Discover approved rollback snapshot
   amazon.aws.ec2_snapshot_info:
     region: "{{ assume_role_aws_auth.region }}"
@@ -30,28 +47,8 @@
   changed_when: false
   no_log: true
 
-- name: Validate rollback snapshot identity and completion
-  ansible.builtin.assert:
-    that:
-      - recovered_safety_snapshot.snapshots | length == 1
-      - recovered_safety_snapshot.snapshots[0].snapshot_id ==
-        recovered_rollback_snapshot_id
-      - recovered_safety_snapshot.snapshots[0].volume_id ==
-        recovered_root_volume_id
-      - recovered_safety_snapshot.snapshots[0].state == 'completed'
-    fail_msg: >-
-      Rollback snapshot does not match the original
-      root EBS volume or has not completed.
-
-- name: Require approved rollback snapshot ownership
-  ansible.builtin.assert:
-    that:
-      - recovered_safety_snapshot.snapshots[0].get("tags", {}).get("RecoveryOperationId", "") == recovered_operation_id
-      - recovered_safety_snapshot.snapshots[0].get("tags", {}).get("RecoveryInstanceId", "") == recovered_instance_id
-      - recovered_safety_snapshot.snapshots[0].get("tags", {}).get("Purpose", "") == "OfflineSSMRecoveryRollback"
-    fail_msg: >-
-      Rollback snapshot is missing required recovery identity
-      tags or belongs to another recovery operation.
+- name: Validate snapshot safety assertions
+  ansible.builtin.include_tasks: recovery_snapshot_assertions.yml
 
 - name: Publish recovery safety validation
   ansible.builtin.set_fact:
