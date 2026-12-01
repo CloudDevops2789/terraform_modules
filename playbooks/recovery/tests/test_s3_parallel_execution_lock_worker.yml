@@ -1,0 +1,35 @@
+---
+- name: Compete for exclusive recovery execution lock
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    test_credentials: >-
+      {{
+        lookup('pipe', 'aws configure export-credentials --format process')
+        | from_json
+      }}
+
+  tasks:
+    - name: Acquire exclusive synthetic execution lock
+      ire_platform.aws.recovery_execution_lock:
+        action: acquire
+        bucket: "{{ lookup('env', 'IRE_TEST_BUCKET') }}"
+        prefix: "{{ lookup('env', 'IRE_TEST_PREFIX') }}"
+        operation_id: "{{ lookup('env', 'IRE_TEST_OPERATION_ID') }}"
+        instance_id: i-0123456789abcdef0
+        execution_id: "{{ lookup('env', 'IRE_TEST_EXECUTION_ID') }}"
+        region: us-east-1
+        access_key: "{{ test_credentials.AccessKeyId }}"
+        secret_key: "{{ test_credentials.SecretAccessKey }}"
+        session_token: "{{ test_credentials.SessionToken | default('') }}"
+      register: lock_result
+      no_log: true
+
+    - name: Confirm lock ownership
+      ansible.builtin.assert:
+        that:
+          - lock_result.status == 'ExecutionLockAcquired'
+          - lock_result.lock.execution_id == lookup('env', 'IRE_TEST_EXECUTION_ID')
+        success_msg: "PASS - Execution lock acquired"

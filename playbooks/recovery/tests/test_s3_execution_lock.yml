@@ -1,0 +1,126 @@
+---
+- name: Test exclusive S3 recovery execution ownership
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    test_credentials: >-
+      {{
+        lookup('pipe', 'aws configure export-credentials --format process')
+        | from_json
+      }}
+
+    lock_args: &lock_args
+      bucket: "{{ lookup('env', 'IRE_TEST_BUCKET') }}"
+      prefix: "{{ lookup('env', 'IRE_TEST_PREFIX') }}"
+      operation_id: "{{ lookup('env', 'IRE_TEST_OPERATION_ID') }}"
+      instance_id: i-0123456789abcdef0
+      execution_id: "{{ lookup('env', 'IRE_TEST_EXECUTION_ID') }}"
+      region: us-east-1
+      access_key: "{{ test_credentials.AccessKeyId }}"
+      secret_key: "{{ test_credentials.SecretAccessKey }}"
+      session_token: "{{ test_credentials.SessionToken | default('') }}"
+
+  tasks:
+    - name: Verify execution lock initially absent
+      ire_platform.aws.recovery_execution_lock:
+        <<: *lock_args
+        action: read
+      register: initial
+      no_log: true
+
+    - name: Require unused synthetic execution lock
+      ansible.builtin.assert:
+        that:
+          - not (initial.exists | bool)
+
+    - name: Acquire exclusive execution lock
+      ire_platform.aws.recovery_execution_lock:
+        <<: *lock_args
+        action: acquire
+      register: acquired
+      no_log: true
+
+    - name: Verify successful acquisition
+      ansible.builtin.assert:
+        that:
+          - acquired.status == 'ExecutionLockAcquired'
+          - acquired.lock.execution_id == lookup('env', 'IRE_TEST_EXECUTION_ID')
+          - acquired.lock.operation_id == lookup('env', 'IRE_TEST_OPERATION_ID')
+          - acquired.lock.status == 'Locked'
+
+    - name: Verify ownership through independent S3 read
+      ire_platform.aws.recovery_execution_lock:
+        <<: *lock_args
+        action: verify
+      register: verified
+      no_log: true
+
+    - name: Require matching execution ownership
+      ansible.builtin.assert:
+        that:
+          - verified.status == 'ExecutionLockVerified'
+          - verified.lock.execution_id == acquired.lock.execution_id
+        success_msg: "PASS - Execution ownership verified"
+
+    - name: Reject another execution attempting verification
+      ire_platform.aws.recovery_execution_lock:
+        bucket: "{{ lookup('env', 'IRE_TEST_BUCKET') }}"
+        prefix: "{{ lookup('env', 'IRE_TEST_PREFIX') }}"
+        operation_id: "{{ lookup('env', 'IRE_TEST_OPERATION_ID') }}"
+        instance_id: i-0123456789abcdef0
+        region: us-east-1
+        access_key: "{{ test_credentials.AccessKeyId }}"
+        secret_key: "{{ test_credentials.SecretAccessKey }}"
+        session_token: "{{ test_credentials.SessionToken | default('') }}"
+        action: verify
+        execution_id: competing-execution-002
+      register: competing_verify
+      ignore_errors: true
+      no_log: true
+
+    - name: Require competing execution rejection
+      ansible.builtin.assert:
+        that:
+          - competing_verify is failed
+        success_msg: "PASS - Competing execution rejected"
+
+    - name: Reject duplicate lock acquisition
+      ire_platform.aws.recovery_execution_lock:
+        <<: *lock_args
+        action: acquire
+      register: duplicate_acquire
+      ignore_errors: true
+      no_log: true
+
+    - name: Require duplicate acquisition rejection
+      ansible.builtin.assert:
+        that:
+          - duplicate_acquire is failed
+        success_msg: "PASS - Duplicate acquisition rejected"
+
+    - name: Verify original lock remains intact
+      ire_platform.aws.recovery_execution_lock:
+        <<: *lock_args
+        action: read
+      register: final
+      no_log: true
+
+    - name: Require lock integrity
+      ansible.builtin.assert:
+        that:
+          - final.exists | bool
+          - final.lock == acquired.lock
+          - final.lock.execution_id == lookup('env', 'IRE_TEST_EXECUTION_ID')
+        success_msg: "PASS - Original execution ownership preserved"
+
+    - name: Display integration-test evidence
+      ansible.builtin.debug:
+        msg:
+          operation_id: "{{ lookup('env', 'IRE_TEST_OPERATION_ID') }}"
+          lock_key: "{{ final.key }}"
+          acquisition: Verified
+          competing_execution: Rejected
+          duplicate_acquisition: Rejected
+          ec2_operations_performed: false
