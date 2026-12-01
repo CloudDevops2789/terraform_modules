@@ -1,0 +1,38 @@
+---
+- name: Verify prepared Linux recovery against live AWS
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  pre_tasks:
+    - name: Assume approved IRE AWS role
+      ansible.builtin.include_role:
+        name: ire_platform.aws.assume_role
+      vars:
+        assume_role_application_name: "ire-recovered-ssm"
+
+  tasks:
+    - name: Reconcile persisted recovery records
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: operation_reconcile.yml
+
+    - name: Discover live recovery state
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: recovery_state.yml
+
+    - name: Classify current EBS attachment phase
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: recovery_phase.yml
+
+    - name: Verify persisted recovery identity
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: operation_consistency.yml
+
+    - name: Publish consistency results to AAP
+      ansible.builtin.set_stats:
+        data:
+          recovered_operation_consistency: "{{ recovered_operation_consistency }}"

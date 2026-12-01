@@ -1,0 +1,26 @@
+---
+- name: Test persisted recovery identity consistency
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    scenarios:
+      - name: Matching recovery identities
+        expect_failure: false
+
+      - name: Unexpected live root EBS volume
+        live_volume_id: vol-09999999999999999
+        expect_failure: true
+
+      - name: Original EC2 power state changed
+        live_power_state: stopped
+        expect_failure: true
+
+  tasks:
+    - name: Exercise recovery identity consistency scenarios
+      ansible.builtin.include_tasks: operation_consistency_case.yml
+      loop: "{{ scenarios }}"
+      loop_control:
+        loop_var: scenario
+        label: "{{ scenario.name }}"

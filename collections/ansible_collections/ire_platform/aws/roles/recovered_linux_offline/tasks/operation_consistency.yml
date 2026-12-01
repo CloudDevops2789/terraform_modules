@@ -1,0 +1,71 @@
+---
+- name: Require verified recovery persistence and AWS discovery
+  ansible.builtin.assert:
+    that:
+      - recovered_operation_reconciliation is defined
+      - recovered_operation_reconciliation.status == 'ExistingOperationVerified'
+      - reconcile_operation.exists | bool
+      - reconcile_claim.exists | bool
+      - recovery_state_target.instances | length == 1
+      - recovery_state_volume is defined
+      - recovered_attachment_phase_assessment is defined
+    fail_msg: >-
+      A matching Prepared recovery operation, ownership claim,
+      and live AWS recovery-state discovery are required.
+
+- name: Capture persisted recovery metadata
+  ansible.builtin.set_fact:
+    recovered_consistency_record: "{{ reconcile_operation.record }}"
+
+- name: Validate persisted identities against live AWS
+  ansible.builtin.assert:
+    that:
+      - recovered_consistency_record.operation_id == recovered_operation_id
+      - recovered_consistency_record.phase == 'Prepared'
+      - recovered_consistency_record.target_instance_id == recovered_instance_id
+      - recovered_consistency_record.target_vpc_id == recovered_expected_vpc_id
+      - recovered_consistency_record.target_vpc_id == recovery_state_target.instances[0].vpc_id
+      - recovered_consistency_record.root_volume_id == recovered_root_volume_id
+      - recovered_consistency_record.root_volume_id == recovery_state_volume.id
+      - recovered_consistency_record.root_device == recovered_root_device_name
+      - recovered_consistency_record.root_device == recovery_state_target.instances[0].root_device_name
+      - recovered_consistency_record.availability_zone == recovery_state_volume.zone
+      - recovered_consistency_record.availability_zone == recovery_state_target.instances[0].placement.availability_zone
+      - recovered_consistency_record.helper_instance_id == recovered_helper_instance_id
+      - recovered_consistency_record.rollback_snapshot_id == recovered_rollback_snapshot_id
+      - recovered_consistency_record.original_power_state in ['running', 'stopped']
+      - recovered_consistency_record.original_power_state == recovery_state_target.instances[0].state.name
+      - recovered_attachment_phase_assessment.phase in ['TargetRunning', 'TargetStopped']
+      - reconcile_claim.claim.operation_id == recovered_operation_id
+      - reconcile_claim.claim.target_instance_id == recovered_instance_id
+      - reconcile_claim.claim.status == 'Claimed'
+    fail_msg: >-
+      Persisted recovery identity or original power state
+      differs from live AWS. Do not modify EC2 or EBS.
+
+- name: Validate original root attachment remains intact
+  ansible.builtin.assert:
+    that:
+      - recovery_state_attachments | length == 1
+      - recovery_state_attachments[0].instance_id == recovered_instance_id
+      - recovery_state_attachments[0].device == recovered_root_device_name
+      - recovery_state_attachments[0].status == 'attached'
+      - recovery_state_volume.status == 'in-use'
+    fail_msg: >-
+      The root EBS attachment has changed since initialization.
+      Recovery must be reconciled before proceeding.
+
+- name: Publish live recovery identity consistency
+  ansible.builtin.set_fact:
+    recovered_operation_consistency:
+      operation_id: "{{ recovered_operation_id }}"
+      target_instance_id: "{{ recovered_instance_id }}"
+      root_volume_id: "{{ recovered_root_volume_id }}"
+      original_power_state: "{{ recovered_consistency_record.original_power_state }}"
+      attachment_phase: "{{ recovered_attachment_phase_assessment.phase }}"
+      status: PreparedOperationConsistent
+      changes_performed: false
+
+- name: Display consistency assessment
+  ansible.builtin.debug:
+    var: recovered_operation_consistency

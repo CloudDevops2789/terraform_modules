@@ -1,0 +1,72 @@
+---
+- name: Prepare simulated persisted and live recovery state
+  ansible.builtin.set_fact:
+    recovered_operation_id: iretest-12345678
+    recovered_instance_id: i-0123456789abcdef0
+    recovered_helper_instance_id: i-0abcdef0123456789
+    recovered_expected_vpc_id: vpc-0123456789abcdef0
+    recovered_root_volume_id: vol-0123456789abcdef0
+    recovered_root_device_name: /dev/xvda
+    recovered_rollback_snapshot_id: snap-0123456789abcdef0
+    recovered_operation_reconciliation:
+      status: ExistingOperationVerified
+    reconcile_operation:
+      exists: true
+      record:
+        operation_id: iretest-12345678
+        phase: Prepared
+        target_instance_id: i-0123456789abcdef0
+        target_vpc_id: vpc-0123456789abcdef0
+        helper_instance_id: i-0abcdef0123456789
+        root_volume_id: vol-0123456789abcdef0
+        root_device: /dev/xvda
+        availability_zone: us-east-1a
+        rollback_snapshot_id: snap-0123456789abcdef0
+        original_power_state: running
+    reconcile_claim:
+      exists: true
+      claim:
+        operation_id: iretest-12345678
+        target_instance_id: i-0123456789abcdef0
+        status: Claimed
+    recovery_state_target:
+      instances:
+        - instance_id: i-0123456789abcdef0
+          vpc_id: vpc-0123456789abcdef0
+          root_device_name: /dev/xvda
+          state:
+            name: "{{ scenario.live_power_state | default('running') }}"
+          placement:
+            availability_zone: us-east-1a
+    recovery_state_volume:
+      id: "{{ scenario.live_volume_id | default('vol-0123456789abcdef0') }}"
+      zone: us-east-1a
+      status: in-use
+    recovery_state_attachments:
+      - instance_id: i-0123456789abcdef0
+        device: /dev/xvda
+        status: attached
+    recovered_attachment_phase_assessment:
+      phase: TargetRunning
+
+- name: Execute production consistency validation
+  block:
+    - name: Validate persisted identity against simulated AWS
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: operation_consistency.yml
+  rescue:
+    - name: Record expected validation failure
+      ansible.builtin.set_fact:
+        consistency_validation_failed: true
+
+- name: Verify scenario outcome
+  ansible.builtin.assert:
+    that:
+      - (consistency_validation_failed | default(false) | bool) == (scenario.expect_failure | bool)
+    success_msg: "PASS - {{ scenario.name }}"
+    fail_msg: "FAIL - {{ scenario.name }}"
+
+- name: Clear failure indicator before next scenario
+  ansible.builtin.set_fact:
+    consistency_validation_failed: false
