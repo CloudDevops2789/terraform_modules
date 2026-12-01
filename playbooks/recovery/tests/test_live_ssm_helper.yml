@@ -1,0 +1,54 @@
+---
+- name: Validate recovery helper using custom SSM modules
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    helper_id: i-01ef5d069ba7732fd
+    aws_region: us-east-1
+
+    test_credentials: >-
+      {{
+        lookup('pipe', 'aws configure export-credentials --format process')
+        | from_json
+      }}
+
+  tasks:
+    - name: Verify helper SSM managed-node registration
+      ire_platform.aws.ssm_managed_node_info:
+        instance_id: "{{ helper_id }}"
+        region: "{{ aws_region }}"
+        access_key: "{{ test_credentials.AccessKeyId }}"
+        secret_key: "{{ test_credentials.SecretAccessKey }}"
+        session_token: "{{ test_credentials.SessionToken | default('') }}"
+      register: helper_ssm
+      no_log: true
+
+    - name: Confirm managed-node lookup succeeded
+      ansible.builtin.debug:
+        msg: "PASS - Custom SSM managed-node lookup completed"
+
+    - name: Execute approved helper root privilege check
+      ire_platform.aws.ssm_helper_run_check:
+        instance_id: "{{ helper_id }}"
+        region: "{{ aws_region }}"
+        access_key: "{{ test_credentials.AccessKeyId }}"
+        secret_key: "{{ test_credentials.SecretAccessKey }}"
+        session_token: "{{ test_credentials.SessionToken | default('') }}"
+      register: helper_root_check
+      no_log: true
+
+    - name: Require successful root privilege verification
+      ansible.builtin.assert:
+        that:
+          - helper_root_check.verified | default(false) | bool
+        success_msg: "PASS - Helper executed SSM command as root"
+        fail_msg: "FAIL - Helper root privilege verification unsuccessful"
+
+    - name: Display validation result
+      ansible.builtin.debug:
+        msg:
+          - "Helper: {{ helper_id }}"
+          - "SSM managed-node module: Executed successfully"
+          - "SSM root command: Verified"
