@@ -30,12 +30,12 @@ options:
     description: Recovery phase expected before the update.
     type: str
     required: true
-    choices: [Prepared]
+    choices: [Prepared, StopRequested]
   next_phase:
     description: Recovery phase to persist.
     type: str
     required: true
-    choices: [StopRequested]
+    choices: [StopRequested, TargetStopped]
   region:
     description: AWS region.
     type: str
@@ -100,10 +100,10 @@ def main():
             operation_id=dict(type="str", required=True),
             expected_etag=dict(type="str", required=True),
             expected_phase=dict(
-                type="str", required=True, choices=["Prepared"]
+                type="str", required=True, choices=["Prepared", "StopRequested"]
             ),
             next_phase=dict(
-                type="str", required=True, choices=["StopRequested"]
+                type="str", required=True, choices=["StopRequested", "TargetStopped"]
             ),
             region=dict(type="str", required=True),
             access_key=dict(type="str", required=True, no_log=True),
@@ -135,6 +135,14 @@ def main():
         module.fail_json(
             msg="Expected ETag must be a quoted S3 ETag"
         )
+
+    allowed_transitions = {
+        "Prepared": "StopRequested",
+        "StopRequested": "TargetStopped",
+    }
+
+    if allowed_transitions.get(p["expected_phase"]) != p["next_phase"]:
+        module.fail_json(msg="Invalid recovery phase transition")
 
     key = "%s/%s.json" % (prefix, p["operation_id"])
 

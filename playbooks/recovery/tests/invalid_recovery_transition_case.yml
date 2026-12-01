@@ -1,0 +1,23 @@
+---
+- name: Attempt invalid phase transition
+  ire_platform.aws.recovery_operation_update:
+    bucket: "{{ test_auth.bucket }}"
+    operation_id: "{{ test_auth.operation_id }}"
+    expected_etag: "{{ test_auth.expected_etag }}"
+    expected_phase: "{{ transition.expected_phase }}"
+    next_phase: "{{ transition.next_phase }}"
+    region: "{{ test_auth.region }}"
+    access_key: "{{ test_auth.access_key }}"
+    secret_key: "{{ test_auth.secret_key }}"
+    session_token: "{{ test_auth.session_token }}"
+  register: invalid_transition_result
+  ignore_errors: true
+
+- name: Require invalid transition rejection
+  ansible.builtin.assert:
+    that:
+      - invalid_transition_result is failed
+      - invalid_transition_result.msg == 'Invalid recovery phase transition'
+    success_msg: >-
+      PASS - Rejected {{ transition.expected_phase }}
+      to {{ transition.next_phase }}

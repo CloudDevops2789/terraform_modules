@@ -1,0 +1,29 @@
+---
+- name: Reject invalid recovery phase transitions
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    invalid_transitions:
+      - expected_phase: Prepared
+        next_phase: TargetStopped
+
+      - expected_phase: StopRequested
+        next_phase: StopRequested
+
+    test_auth:
+      bucket: synthetic-recovery-test
+      operation_id: synthetic-transition-test
+      expected_etag: '"synthetic-etag"'
+      region: us-east-1
+      access_key: synthetic
+      secret_key: synthetic
+      session_token: synthetic
+
+  tasks:
+    - name: Exercise invalid phase transitions
+      ansible.builtin.include_tasks: invalid_recovery_transition_case.yml
+      loop: "{{ invalid_transitions }}"
+      loop_control:
+        loop_var: transition
