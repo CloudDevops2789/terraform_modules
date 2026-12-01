@@ -1,0 +1,117 @@
+---
+- name: Require explicit root restoration approval
+  ansible.builtin.assert:
+    that:
+      - recovered_offline_approved | default(false) | bool
+      - recovered_root_restore_approved | default(false) | bool
+      - recovered_execution_id is defined
+      - recovered_root_device_name == '/dev/xvda'
+      - assume_role_aws_auth is defined
+    fail_msg: Original root restoration requires explicit approval.
+
+- name: Reconcile recovery operation and target claim
+  ansible.builtin.include_tasks: operation_reconcile.yml
+
+- name: Discover target and EBS state
+  ansible.builtin.include_tasks: recovery_state.yml
+
+- name: Classify detached-volume state
+  ansible.builtin.include_tasks: recovery_phase.yml
+
+- name: Validate rollback snapshot and account ownership
+  ansible.builtin.include_tasks: recovery_safety.yml
+
+- name: Verify existing execution lock
+  ire_platform.aws.recovery_execution_lock:
+    action: verify
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    instance_id: "{{ recovered_instance_id }}"
+    execution_id: "{{ recovered_execution_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: restore_lock
+  changed_when: false
+  no_log: true
+
+- name: Verify exact detached recovery volume and original target
+  ansible.builtin.assert:
+    that:
+      - restore_lock.status == 'ExecutionLockVerified'
+      - reconcile_operation.exists | bool
+      - reconcile_claim.exists | bool
+      - reconcile_operation.record.operation_id == recovered_operation_id
+      - reconcile_operation.record.phase == 'HelperAttached'
+      - recovered_operation_reconciliation.status == 'HelperAttachedReconciliationRequired'
+      - reconcile_operation.record.target_instance_id == recovered_instance_id
+      - reconcile_operation.record.helper_instance_id == recovered_helper_instance_id
+      - reconcile_operation.record.root_volume_id == recovered_root_volume_id
+      - reconcile_operation.record.root_device == recovered_root_device_name
+      - reconcile_operation.record.rollback_snapshot_id == recovered_rollback_snapshot_id
+      - reconcile_claim.claim.operation_id == recovered_operation_id
+      - reconcile_claim.claim.target_instance_id == recovered_instance_id
+      - reconcile_claim.claim.status == 'Claimed'
+      - recovered_safety_validation.status == 'RecoverySafetyValidated'
+      - recovered_attachment_phase_assessment.phase == 'DetachedAvailable'
+      - recovery_state_volume.status == 'available'
+      - recovery_state_attachments | length == 0
+      - recovery_state_target.instances | length == 1
+      - recovery_state_target.instances[0].instance_id == recovered_instance_id
+      - recovery_state_target.instances[0].state.name == 'stopped'
+      - recovery_state_target.instances[0].root_device_name == recovered_root_device_name
+      - recovery_state_target.instances[0].placement.availability_zone == recovery_state_volume.zone
+      - >-
+        (recovery_state_target.instances[0].block_device_mappings
+         | default([]) | length) == 0
+    fail_msg: >-
+      Original target, exclusive execution ownership or detached
+      root-volume state is invalid. Restoration blocked.
+
+- name: Reattach original root EBS to stopped target
+  amazon.aws.ec2_vol:
+    id: "{{ recovered_root_volume_id }}"
+    instance: "{{ recovered_instance_id }}"
+    device_name: "{{ recovered_root_device_name }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: restore_attachment
+
+- name: Wait for exact original root attachment
+  amazon.aws.ec2_vol_info:
+    filters:
+      volume-id: "{{ recovered_root_volume_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: restore_volume_state
+  changed_when: false
+  until: >-
+    restore_volume_state.volumes | length == 1
+    and restore_volume_state.volumes[0].status == 'in-use'
+    and (restore_volume_state.volumes[0].attachment_set
+         | default([]) | length) == 1
+    and restore_volume_state.volumes[0].attachment_set[0].instance_id
+        == recovered_instance_id
+    and restore_volume_state.volumes[0].attachment_set[0].device
+        == recovered_root_device_name
+    and restore_volume_state.volumes[0].attachment_set[0].status
+        == 'attached'
+  retries: 30
+  delay: 10
+  no_log: true
+
+- name: Publish verified target restoration result
+  ansible.builtin.debug:
+    msg:
+      operation_id: "{{ recovered_operation_id }}"
+      execution_id: "{{ recovered_execution_id }}"
+      target_instance_id: "{{ recovered_instance_id }}"
+      root_volume_id: "{{ recovered_root_volume_id }}"
+      device: "{{ recovered_root_device_name }}"
+      status: OriginalRootReattached
+      target_started: false
