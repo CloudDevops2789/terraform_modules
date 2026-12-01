@@ -21,8 +21,8 @@
               and reconcile_claim.claim.operation_id == recovered_operation_id
               and reconcile_claim.claim.target_instance_id == recovered_instance_id
               and reconcile_claim.claim.status == 'Claimed'
-              and reconcile_operation.record.phase in ['Prepared', 'StopRequested', 'TargetStopped'] %}
-      {{ {"Prepared": "ExistingOperationVerified", "StopRequested": "StopRequestedReconciliationRequired", "TargetStopped": "TargetStoppedReconciliationRequired"}[reconcile_operation.record.phase] }}
+              and reconcile_operation.record.phase in ['Prepared', 'StopRequested', 'TargetStopped', 'RootDetached', 'HelperAttached'] %}
+      {{ {"Prepared": "ExistingOperationVerified", "StopRequested": "StopRequestedReconciliationRequired", "TargetStopped": "TargetStoppedReconciliationRequired", "RootDetached": "RootDetachedReconciliationRequired", "HelperAttached": "HelperAttachedReconciliationRequired"}[reconcile_operation.record.phase] }}
       {% else %}
       ManualInterventionRequired
       {% endif %}

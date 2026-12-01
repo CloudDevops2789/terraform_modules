@@ -1,0 +1,132 @@
+---
+- name: Require explicit helper-phase reconciliation approval
+  ansible.builtin.assert:
+    that:
+      - recovered_offline_approved | default(false) | bool
+      - recovered_helper_reconcile_approved | default(false) | bool
+      - recovered_execution_id is defined
+      - recovered_helper_device_name is defined
+      - recovered_helper_device_name == '/dev/sdf'
+      - assume_role_aws_auth is defined
+    fail_msg: HelperAttached reconciliation requires explicit approval.
+
+- name: Read existing recovery operation and target claim
+  ansible.builtin.include_tasks: operation_reconcile.yml
+
+- name: Discover current target and EBS state
+  ansible.builtin.include_tasks: recovery_state.yml
+
+- name: Classify current EBS attachment
+  ansible.builtin.include_tasks: recovery_phase.yml
+
+- name: Validate rollback snapshot and account
+  ansible.builtin.include_tasks: recovery_safety.yml
+
+- name: Verify existing exclusive execution lock
+  ire_platform.aws.recovery_execution_lock:
+    action: verify
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    instance_id: "{{ recovered_instance_id }}"
+    execution_id: "{{ recovered_execution_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: helper_reconcile_lock
+  changed_when: false
+  no_log: true
+
+- name: Discover current helper instance
+  amazon.aws.ec2_instance_info:
+    instance_ids:
+      - "{{ recovered_helper_instance_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: helper_reconcile_instance
+  changed_when: false
+
+- name: Require exact live HelperAttached recovery state
+  ansible.builtin.assert:
+    that:
+      - helper_reconcile_lock.status == 'ExecutionLockVerified'
+      - reconcile_operation.exists | bool
+      - reconcile_claim.exists | bool
+      - reconcile_operation.record.operation_id == recovered_operation_id
+      - reconcile_operation.record.phase == 'TargetStopped'
+      - recovered_operation_reconciliation.status == 'TargetStoppedReconciliationRequired'
+      - reconcile_operation.record.target_instance_id == recovered_instance_id
+      - reconcile_operation.record.helper_instance_id == recovered_helper_instance_id
+      - reconcile_operation.record.root_volume_id == recovered_root_volume_id
+      - reconcile_operation.record.root_device == recovered_root_device_name
+      - reconcile_operation.record.rollback_snapshot_id == recovered_rollback_snapshot_id
+      - reconcile_claim.claim.operation_id == recovered_operation_id
+      - reconcile_claim.claim.target_instance_id == recovered_instance_id
+      - reconcile_claim.claim.status == 'Claimed'
+      - recovered_safety_validation.status == 'RecoverySafetyValidated'
+      - recovered_attachment_phase_assessment.phase == 'HelperAttached'
+      - recovery_state_target.instances[0].state.name == 'stopped'
+      - recovery_state_volume.status == 'in-use'
+      - recovery_state_attachments | length == 1
+      - recovery_state_attachments[0].instance_id == recovered_helper_instance_id
+      - recovery_state_attachments[0].device == recovered_helper_device_name
+      - recovery_state_attachments[0].status == 'attached'
+      - helper_reconcile_instance.instances | length == 1
+      - helper_reconcile_instance.instances[0].instance_id == recovered_helper_instance_id
+      - helper_reconcile_instance.instances[0].state.name == 'running'
+      - helper_reconcile_instance.instances[0].placement.availability_zone == recovery_state_volume.zone
+      - reconcile_operation.etag is defined
+      - reconcile_operation.etag is match('^"[^"]+"$')
+    fail_msg: >-
+      S3 ownership or live AWS state does not match
+      the approved HelperAttached reconciliation.
+      No S3 update is permitted.
+
+- name: Persist verified HelperAttached phase
+  ire_platform.aws.recovery_operation_update:
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    expected_etag: "{{ reconcile_operation.etag }}"
+    expected_phase: TargetStopped
+    next_phase: HelperAttached
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: helper_reconcile_update
+  no_log: true
+
+- name: Require successful conditional phase update
+  ansible.builtin.assert:
+    that:
+      - helper_reconcile_update.changed | bool
+      - helper_reconcile_update.phase == 'HelperAttached'
+      - helper_reconcile_update.status == 'Updated'
+    fail_msg: Conditional HelperAttached phase update failed.
+
+- name: Re-read persisted operation and claim
+  ansible.builtin.include_tasks: operation_reconcile.yml
+
+- name: Verify persisted HelperAttached checkpoint
+  ansible.builtin.assert:
+    that:
+      - reconcile_operation.exists | bool
+      - reconcile_operation.record.phase == 'HelperAttached'
+      - recovered_operation_reconciliation.status == 'HelperAttachedReconciliationRequired'
+      - reconcile_operation.record.operation_id == recovered_operation_id
+      - reconcile_operation.record.root_volume_id == recovered_root_volume_id
+      - reconcile_claim.claim.operation_id == recovered_operation_id
+    fail_msg: Persisted HelperAttached checkpoint could not be verified.
+
+- name: Publish verified reconciliation result
+  ansible.builtin.debug:
+    msg:
+      operation_id: "{{ recovered_operation_id }}"
+      execution_id: "{{ recovered_execution_id }}"
+      persisted_phase: "{{ reconcile_operation.record.phase }}"
+      aws_attachment_phase: "{{ recovered_attachment_phase_assessment.phase }}"
+      volume_id: "{{ recovered_root_volume_id }}"
+      helper_instance_id: "{{ recovered_helper_instance_id }}"
+      status: HelperAttachmentReconciled

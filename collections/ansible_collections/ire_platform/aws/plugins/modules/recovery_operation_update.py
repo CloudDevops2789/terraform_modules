@@ -30,12 +30,12 @@ options:
     description: Recovery phase expected before the update.
     type: str
     required: true
-    choices: [Prepared, StopRequested]
+    choices: [Prepared, StopRequested, TargetStopped, RootDetached]
   next_phase:
     description: Recovery phase to persist.
     type: str
     required: true
-    choices: [StopRequested, TargetStopped]
+    choices: [StopRequested, TargetStopped, RootDetached, HelperAttached]
   region:
     description: AWS region.
     type: str
@@ -100,10 +100,10 @@ def main():
             operation_id=dict(type="str", required=True),
             expected_etag=dict(type="str", required=True),
             expected_phase=dict(
-                type="str", required=True, choices=["Prepared", "StopRequested"]
+                type="str", required=True, choices=["Prepared", "StopRequested", "TargetStopped", "RootDetached"]
             ),
             next_phase=dict(
-                type="str", required=True, choices=["StopRequested", "TargetStopped"]
+                type="str", required=True, choices=["StopRequested", "TargetStopped", "RootDetached", "HelperAttached"]
             ),
             region=dict(type="str", required=True),
             access_key=dict(type="str", required=True, no_log=True),
@@ -137,11 +137,13 @@ def main():
         )
 
     allowed_transitions = {
-        "Prepared": "StopRequested",
-        "StopRequested": "TargetStopped",
+        "Prepared": {"StopRequested"},
+        "StopRequested": {"TargetStopped"},
+        "TargetStopped": {"RootDetached", "HelperAttached"},
+        "RootDetached": {"HelperAttached"},
     }
 
-    if allowed_transitions.get(p["expected_phase"]) != p["next_phase"]:
+    if p["next_phase"] not in allowed_transitions.get(p["expected_phase"], set()):
         module.fail_json(msg="Invalid recovery phase transition")
 
     key = "%s/%s.json" % (prefix, p["operation_id"])
