@@ -1,0 +1,56 @@
+---
+- name: Validate live Linux recovery rollback snapshot
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    recovered_instance_id: i-07020e4d0af6d0a84
+    recovered_helper_instance_id: i-01ef5d069ba7732fd
+    recovered_expected_vpc_id: vpc-04752ba8e7e5085ca
+
+    recovered_approved_helper_vpc_ids:
+      - vpc-04752ba8e7e5085ca
+
+    recovered_operation_id: irelabssm190-001
+
+    recovered_snapshot_apply: true
+    recovered_snapshot_approved: true
+
+  tasks:
+    - name: Prepare home-lab AWS authentication
+      ansible.builtin.set_fact:
+        assume_role_aws_auth:
+          region: us-east-1
+          access_key: "{{ lab_credentials.AccessKeyId }}"
+          secret_key: "{{ lab_credentials.SecretAccessKey }}"
+          session_token: "{{ lab_credentials.SessionToken | default('') }}"
+      vars:
+        lab_credentials: >-
+          {{
+            lookup('pipe', 'aws configure export-credentials --format process')
+            | from_json
+          }}
+      no_log: true
+
+    - name: Execute approved recovery snapshot workflow
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+
+    - name: Verify rollback snapshot protection
+      ansible.builtin.assert:
+        that:
+          - recovered_snapshot_assessment.status == 'RollbackSnapshotValidated'
+          - recovered_snapshot_assessment.snapshot_id is match('^snap-[0-9a-f]{8,17}$')
+          - recovered_snapshot_assessment.root_volume_id == 'vol-0255db6b74a3f1764'
+          - recovered_snapshot_assessment.recovery_operation_id == recovered_operation_id
+        success_msg: "PASS - Live rollback snapshot validated"
+
+    - name: Display verified rollback snapshot
+      ansible.builtin.debug:
+        msg:
+          - "Operation: {{ recovered_operation_id }}"
+          - "Target: {{ recovered_instance_id }}"
+          - "Root EBS: {{ recovered_snapshot_assessment.root_volume_id }}"
+          - "Snapshot: {{ recovered_snapshot_assessment.snapshot_id }}"
+          - "Status: {{ recovered_snapshot_assessment.status }}"
