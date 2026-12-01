@@ -1,0 +1,97 @@
+---
+- name: Simulate approved recovery metadata
+  ansible.builtin.set_fact:
+    recovered_operation_id: test-operation
+    recovered_instance_id: i-0123456789abcdef0
+    recovered_helper_instance_id: i-0abcdef0123456789
+    recovered_expected_vpc_id: vpc-0123456789abcdef0
+    recovered_root_volume_id: vol-0123456789abcdef0
+    recovered_root_device_name: /dev/xvda
+    recovered_rollback_snapshot_id: snap-0123456789abcdef0
+
+    reconcile_operation:
+      exists: true
+      record:
+        operation_id: test-operation
+        phase: Prepared
+        target_instance_id: i-0123456789abcdef0
+        target_vpc_id: vpc-0123456789abcdef0
+        helper_instance_id: i-0abcdef0123456789
+        root_volume_id: vol-0123456789abcdef0
+        root_device: /dev/xvda
+        availability_zone: us-east-1a
+        rollback_snapshot_id: snap-0123456789abcdef0
+        original_power_state: running
+
+    reconcile_claim:
+      exists: true
+      claim:
+        operation_id: test-operation
+        target_instance_id: i-0123456789abcdef0
+        status: Claimed
+
+    recovered_operation_reconciliation:
+      status: ExistingOperationVerified
+
+    recovered_state_assessment:
+      status: ReadyForRecovery
+
+    recovered_attachment_phase_assessment:
+      phase: TargetRunning
+
+    recovery_state_target:
+      instances:
+        - instance_id: i-0123456789abcdef0
+          vpc_id: vpc-0123456789abcdef0
+          root_device_name: /dev/xvda
+          state:
+            name: running
+
+    recovery_state_volume:
+      id: vol-0123456789abcdef0
+      zone: us-east-1a
+      status: in-use
+
+    recovery_state_attachments: >-
+      {{
+        [
+          {
+            'instance_id': scenario.attachment_instance | default('i-0123456789abcdef0'),
+            'device': scenario.attachment_device | default('/dev/xvda'),
+            'status': scenario.attachment_status | default('attached')
+          }
+        ]
+        +
+        (
+          [
+            {
+              'instance_id': 'i-08888888888888888',
+              'device': '/dev/sdg',
+              'status': 'attached'
+            }
+          ]
+          if scenario.duplicate_attachment | default(false) | bool
+          else []
+        )
+      }}
+
+- name: Execute shutdown decision expecting rejection
+  block:
+    - name: Run production safety validation
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: shutdown_decision.yml
+
+    - name: Fail if unsafe attachment was accepted
+      ansible.builtin.fail:
+        msg: Unsafe EBS attachment was unexpectedly accepted
+
+  rescue:
+    - name: Verify rejection was due to attachment safety
+      ansible.builtin.assert:
+        that:
+          - ansible_failed_result is defined
+          - ansible_failed_result.msg is defined
+          - "'Recovery ownership or original infrastructure identity' in ansible_failed_result.msg"
+        success_msg: >-
+          PASS - {{ scenario.name }} rejected safely

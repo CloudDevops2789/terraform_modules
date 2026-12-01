@@ -1,0 +1,27 @@
+---
+- name: Reject unsafe recovery root attachments
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    scenarios:
+      - name: Wrong EC2 attachment owner
+        attachment_instance: i-09999999999999999
+
+      - name: Incorrect root device
+        attachment_device: /dev/sdf
+
+      - name: Multiple EBS attachments
+        duplicate_attachment: true
+
+      - name: EBS attachment not ready
+        attachment_status: attaching
+
+  tasks:
+    - name: Exercise unsafe attachment scenarios
+      ansible.builtin.include_tasks: shutdown_attachment_rejection_case.yml
+      loop: "{{ scenarios }}"
+      loop_control:
+        loop_var: scenario
+        label: "{{ scenario.name }}"

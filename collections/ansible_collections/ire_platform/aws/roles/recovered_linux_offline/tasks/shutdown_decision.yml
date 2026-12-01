@@ -1,0 +1,98 @@
+---
+- name: Require recovered operation and AWS state
+  ansible.builtin.assert:
+    that:
+      - reconcile_operation is defined
+      - reconcile_claim is defined
+      - reconcile_operation.exists | bool
+      - reconcile_claim.exists | bool
+      - recovered_operation_reconciliation is defined
+      - recovered_state_assessment is defined
+      - recovered_attachment_phase_assessment is defined
+      - recovery_state_target.instances | length == 1
+      - recovery_state_volume is defined
+      - recovery_state_attachments is defined
+    fail_msg: >-
+      Shutdown assessment requires persisted ownership
+      and fresh EC2/EBS discovery.
+
+- name: Capture shutdown assessment inputs
+  ansible.builtin.set_fact:
+    shutdown_record: "{{ reconcile_operation.record }}"
+    shutdown_claim: "{{ reconcile_claim.claim }}"
+    shutdown_target_state: "{{ recovery_state_target.instances[0].state.name }}"
+    shutdown_attachment_phase: "{{ recovered_attachment_phase_assessment.phase }}"
+
+- name: Validate persisted recovery identity
+  ansible.builtin.assert:
+    that:
+      - shutdown_record.operation_id == recovered_operation_id
+      - shutdown_record.target_instance_id == recovered_instance_id
+      - shutdown_record.target_vpc_id == recovered_expected_vpc_id
+      - shutdown_record.root_volume_id == recovered_root_volume_id
+      - shutdown_record.root_device == recovered_root_device_name
+      - shutdown_record.helper_instance_id == recovered_helper_instance_id
+      - shutdown_record.rollback_snapshot_id == recovered_rollback_snapshot_id
+      - shutdown_record.original_power_state == 'running'
+      - shutdown_record.availability_zone == recovery_state_volume.zone
+      - shutdown_claim.operation_id == recovered_operation_id
+      - shutdown_claim.target_instance_id == recovered_instance_id
+      - shutdown_claim.status == 'Claimed'
+      - recovery_state_target.instances[0].instance_id == recovered_instance_id
+      - recovery_state_target.instances[0].vpc_id == recovered_expected_vpc_id
+      - recovery_state_target.instances[0].root_device_name == recovered_root_device_name
+      - recovery_state_volume.id == recovered_root_volume_id
+      - recovery_state_volume.status == "in-use"
+      - recovery_state_attachments | length == 1
+      - recovery_state_attachments[0].instance_id == recovered_instance_id
+      - recovery_state_attachments[0].device == recovered_root_device_name
+      - recovery_state_attachments[0].status == "attached"
+      - recovered_helper_instance_id != recovered_instance_id
+    fail_msg: >-
+      Recovery ownership or original infrastructure
+      identity differs from the persisted operation.
+
+- name: Classify shutdown decision
+  ansible.builtin.set_fact:
+    shutdown_next_action: >-
+      {% set phase = shutdown_record.phase %}
+      {% set state = shutdown_target_state %}
+      {% set attachment = shutdown_attachment_phase %}
+      {% if phase == 'Prepared'
+            and state == 'running'
+            and attachment == 'TargetRunning'
+            and recovered_operation_reconciliation.status == 'ExistingOperationVerified' %}
+      RequestStop
+      {% elif phase == 'StopRequested'
+              and state == 'running'
+              and attachment == 'TargetRunning'
+              and recovered_operation_reconciliation.status == 'StopRequestedReconciliationRequired' %}
+      ResumeStop
+      {% elif phase == 'StopRequested'
+              and state == 'stopped'
+              and attachment == 'TargetStopped'
+              and recovered_operation_reconciliation.status == 'StopRequestedReconciliationRequired' %}
+      FinalizeStop
+      {% elif phase == 'TargetStopped'
+              and state == 'stopped'
+              and attachment == 'TargetStopped'
+              and recovered_operation_reconciliation.status == 'TargetStoppedReconciliationRequired' %}
+      AlreadyStopped
+      {% else %}
+      ManualInterventionRequired
+      {% endif %}
+
+- name: Publish shutdown assessment
+  ansible.builtin.set_fact:
+    recovered_shutdown_assessment:
+      operation_id: "{{ recovered_operation_id }}"
+      target_instance_id: "{{ recovered_instance_id }}"
+      persisted_phase: "{{ shutdown_record.phase }}"
+      actual_ec2_state: "{{ shutdown_target_state }}"
+      attachment_phase: "{{ shutdown_attachment_phase }}"
+      next_action: "{{ shutdown_next_action | trim }}"
+      changes_performed: false
+
+- name: Display shutdown assessment
+  ansible.builtin.debug:
+    var: recovered_shutdown_assessment

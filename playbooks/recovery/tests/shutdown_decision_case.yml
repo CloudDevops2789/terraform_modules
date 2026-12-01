@@ -1,0 +1,73 @@
+---
+- name: Simulate persisted operation and AWS state
+  ansible.builtin.set_fact:
+    recovered_operation_id: test-operation
+    recovered_instance_id: i-0123456789abcdef0
+    recovered_helper_instance_id: i-0abcdef0123456789
+    recovered_expected_vpc_id: vpc-0123456789abcdef0
+    recovered_root_volume_id: vol-0123456789abcdef0
+    recovered_root_device_name: /dev/xvda
+    recovered_rollback_snapshot_id: snap-0123456789abcdef0
+
+    reconcile_operation:
+      exists: true
+      record:
+        operation_id: test-operation
+        phase: "{{ scenario.phase }}"
+        target_instance_id: i-0123456789abcdef0
+        target_vpc_id: vpc-0123456789abcdef0
+        helper_instance_id: i-0abcdef0123456789
+        root_volume_id: vol-0123456789abcdef0
+        root_device: /dev/xvda
+        availability_zone: us-east-1a
+        rollback_snapshot_id: snap-0123456789abcdef0
+        original_power_state: running
+
+    reconcile_claim:
+      exists: true
+      claim:
+        operation_id: test-operation
+        target_instance_id: i-0123456789abcdef0
+        status: Claimed
+
+    recovered_operation_reconciliation:
+      status: "{{ scenario.reconciliation }}"
+
+    recovered_state_assessment:
+      status: ReadyForRecovery
+
+    recovered_attachment_phase_assessment:
+      phase: "{{ scenario.attachment }}"
+
+    recovery_state_target:
+      instances:
+        - instance_id: i-0123456789abcdef0
+          vpc_id: vpc-0123456789abcdef0
+          root_device_name: /dev/xvda
+          state:
+            name: "{{ scenario.ec2 }}"
+
+    recovery_state_volume:
+      id: vol-0123456789abcdef0
+      zone: us-east-1a
+      status: in-use
+
+    recovery_state_attachments:
+      - instance_id: i-0123456789abcdef0
+        device: /dev/xvda
+        status: attached
+
+- name: Execute production shutdown decision
+  ansible.builtin.include_role:
+    name: ire_platform.aws.recovered_linux_offline
+    tasks_from: shutdown_decision.yml
+
+- name: Verify shutdown decision
+  ansible.builtin.assert:
+    that:
+      - recovered_shutdown_assessment.next_action == scenario.expected
+      - recovered_shutdown_assessment.persisted_phase == scenario.phase
+      - recovered_shutdown_assessment.actual_ec2_state == scenario.ec2
+      - not (recovered_shutdown_assessment.changes_performed | bool)
+    success_msg: >-
+      PASS - {{ scenario.name }} -> {{ scenario.expected }}

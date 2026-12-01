@@ -1,0 +1,50 @@
+---
+- name: Test restart-safe shutdown decisions
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    scenarios:
+      - name: Fresh shutdown
+        phase: Prepared
+        ec2: running
+        attachment: TargetRunning
+        reconciliation: ExistingOperationVerified
+        expected: RequestStop
+
+      - name: Resume interrupted shutdown
+        phase: StopRequested
+        ec2: running
+        attachment: TargetRunning
+        reconciliation: StopRequestedReconciliationRequired
+        expected: ResumeStop
+
+      - name: Finalize completed shutdown
+        phase: StopRequested
+        ec2: stopped
+        attachment: TargetStopped
+        reconciliation: StopRequestedReconciliationRequired
+        expected: FinalizeStop
+
+      - name: Shutdown already recorded
+        phase: TargetStopped
+        ec2: stopped
+        attachment: TargetStopped
+        reconciliation: TargetStoppedReconciliationRequired
+        expected: AlreadyStopped
+
+      - name: Unexpected instance restart
+        phase: TargetStopped
+        ec2: running
+        attachment: TargetRunning
+        reconciliation: TargetStoppedReconciliationRequired
+        expected: ManualInterventionRequired
+
+  tasks:
+    - name: Exercise shutdown decisions
+      ansible.builtin.include_tasks: shutdown_decision_case.yml
+      loop: "{{ scenarios }}"
+      loop_control:
+        loop_var: scenario
+        label: "{{ scenario.name }}"
