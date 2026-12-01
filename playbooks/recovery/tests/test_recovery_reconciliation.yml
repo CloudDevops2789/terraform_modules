@@ -38,6 +38,18 @@
         claim_target: i-09999999999999999
         expected: ManualInterventionRequired
 
+      - name: Shutdown requested but not yet reconciled
+        operation_exists: true
+        claim_exists: true
+        record_phase: StopRequested
+        expected: StopRequestedReconciliationRequired
+
+      - name: Shutdown completed but not yet reconciled
+        operation_exists: true
+        claim_exists: true
+        record_phase: TargetStopped
+        expected: TargetStoppedReconciliationRequired
+
       - name: Unexpected operation phase
         operation_exists: true
         claim_exists: true
