@@ -30,12 +30,12 @@ options:
     description: Recovery phase expected before the update.
     type: str
     required: true
-    choices: [Prepared, StopRequested, TargetStopped, RootDetached]
+    choices: [Prepared, StopRequested, TargetStopped, RootDetached, HelperAttached]
   next_phase:
     description: Recovery phase to persist.
     type: str
     required: true
-    choices: [StopRequested, TargetStopped, RootDetached, HelperAttached]
+    choices: [StopRequested, TargetStopped, RootDetached, HelperAttached, RecoveryValidated]
   region:
     description: AWS region.
     type: str
@@ -100,10 +100,10 @@ def main():
             operation_id=dict(type="str", required=True),
             expected_etag=dict(type="str", required=True),
             expected_phase=dict(
-                type="str", required=True, choices=["Prepared", "StopRequested", "TargetStopped", "RootDetached"]
+                type="str", required=True, choices=["Prepared", "StopRequested", "TargetStopped", "RootDetached", "HelperAttached"]
             ),
             next_phase=dict(
-                type="str", required=True, choices=["StopRequested", "TargetStopped", "RootDetached", "HelperAttached"]
+                type="str", required=True, choices=["StopRequested", "TargetStopped", "RootDetached", "HelperAttached", "RecoveryValidated"]
             ),
             region=dict(type="str", required=True),
             access_key=dict(type="str", required=True, no_log=True),
@@ -141,6 +141,7 @@ def main():
         "StopRequested": {"TargetStopped"},
         "TargetStopped": {"RootDetached", "HelperAttached"},
         "RootDetached": {"HelperAttached"},
+        "HelperAttached": {"RecoveryValidated"},
     }
 
     if p["next_phase"] not in allowed_transitions.get(p["expected_phase"], set()):

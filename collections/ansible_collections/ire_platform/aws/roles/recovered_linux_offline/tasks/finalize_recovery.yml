@@ -1,0 +1,169 @@
+---
+- name: Require explicit recovery finalization approval
+  ansible.builtin.assert:
+    that:
+      - recovered_offline_approved | default(false) | bool
+      - recovered_finalize_approved | default(false) | bool
+      - recovered_execution_id is defined
+      - recovered_ssm_validation_command_id is defined
+      - assume_role_aws_auth is defined
+    fail_msg: Recovery finalization is not authorized.
+
+- name: Reconcile persisted ownership
+  ansible.builtin.include_tasks: operation_reconcile.yml
+
+- name: Discover EC2 and root EBS state
+  ansible.builtin.include_tasks: recovery_state.yml
+
+- name: Classify restored target attachment
+  ansible.builtin.include_tasks: recovery_phase.yml
+
+- name: Verify rollback protection
+  ansible.builtin.include_tasks: recovery_safety.yml
+
+- name: Verify exclusive execution lock
+  ire_platform.aws.recovery_execution_lock:
+    action: verify
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    instance_id: "{{ recovered_instance_id }}"
+    execution_id: "{{ recovered_execution_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: final_lock
+  changed_when: false
+  no_log: true
+
+- name: Read target EC2 status checks
+  ansible.builtin.command:
+    argv:
+      - aws
+      - ec2
+      - describe-instance-status
+      - --instance-ids
+      - "{{ recovered_instance_id }}"
+      - --output
+      - json
+  environment: &aws_environment
+    AWS_DEFAULT_REGION: "{{ assume_role_aws_auth.region }}"
+    AWS_ACCESS_KEY_ID: "{{ assume_role_aws_auth.access_key }}"
+    AWS_SECRET_ACCESS_KEY: "{{ assume_role_aws_auth.secret_key }}"
+    AWS_SESSION_TOKEN: "{{ assume_role_aws_auth.session_token }}"
+  register: final_ec2_status
+  changed_when: false
+  no_log: true
+
+- name: Read target SSM connection status
+  ansible.builtin.command:
+    argv:
+      - aws
+      - ssm
+      - describe-instance-information
+      - --filters
+      - "Key=InstanceIds,Values={{ recovered_instance_id }}"
+      - --output
+      - json
+  environment: *aws_environment
+  register: final_ssm_status
+  changed_when: false
+  no_log: true
+
+- name: Read completed original-target SSM command
+  ansible.builtin.command:
+    argv:
+      - aws
+      - ssm
+      - get-command-invocation
+      - --command-id
+      - "{{ recovered_ssm_validation_command_id }}"
+      - --instance-id
+      - "{{ recovered_instance_id }}"
+      - --output
+      - json
+  environment: *aws_environment
+  register: final_ssm_command
+  changed_when: false
+  no_log: true
+
+- name: Require exact infrastructure recovery evidence
+  ansible.builtin.assert:
+    that:
+      - final_lock.status == 'ExecutionLockVerified'
+      - reconcile_operation.exists | bool
+      - reconcile_claim.exists | bool
+      - reconcile_operation.record.operation_id == recovered_operation_id
+      - reconcile_operation.record.phase == 'HelperAttached'
+      - recovered_operation_reconciliation.status == 'HelperAttachedReconciliationRequired'
+      - reconcile_operation.record.target_instance_id == recovered_instance_id
+      - reconcile_operation.record.helper_instance_id == recovered_helper_instance_id
+      - reconcile_operation.record.root_volume_id == recovered_root_volume_id
+      - reconcile_operation.record.root_device == '/dev/xvda'
+      - reconcile_operation.record.rollback_snapshot_id == recovered_rollback_snapshot_id
+      - reconcile_claim.claim.operation_id == recovered_operation_id
+      - reconcile_claim.claim.target_instance_id == recovered_instance_id
+      - reconcile_claim.claim.status == 'Claimed'
+      - recovered_safety_validation.status == 'RecoverySafetyValidated'
+      - recovered_attachment_phase_assessment.phase == 'TargetRunning'
+      - recovery_state_volume.status == 'in-use'
+      - recovery_state_attachments | length == 1
+      - recovery_state_attachments[0].instance_id == recovered_instance_id
+      - recovery_state_attachments[0].device == '/dev/xvda'
+      - recovery_state_attachments[0].status == 'attached'
+      - (final_ec2_status.stdout | from_json).InstanceStatuses | length == 1
+      - (final_ec2_status.stdout | from_json).InstanceStatuses[0].InstanceId == recovered_instance_id
+      - (final_ec2_status.stdout | from_json).InstanceStatuses[0].InstanceState.Name == 'running'
+      - (final_ec2_status.stdout | from_json).InstanceStatuses[0].SystemStatus.Status == 'ok'
+      - (final_ec2_status.stdout | from_json).InstanceStatuses[0].InstanceStatus.Status == 'ok'
+      - (final_ssm_status.stdout | from_json).InstanceInformationList | length == 1
+      - (final_ssm_status.stdout | from_json).InstanceInformationList[0].InstanceId == recovered_instance_id
+      - (final_ssm_status.stdout | from_json).InstanceInformationList[0].PingStatus == 'Online'
+      - (final_ssm_command.stdout | from_json).CommandId == recovered_ssm_validation_command_id
+      - (final_ssm_command.stdout | from_json).InstanceId == recovered_instance_id
+      - (final_ssm_command.stdout | from_json).Status == 'Success'
+      - (final_ssm_command.stdout | from_json).ResponseCode == 0
+      - >-
+        'ROOT_EBS_SERIAL=vol0255db6b74a3f1764'
+        in (final_ssm_command.stdout | from_json).StandardOutputContent
+      - >-
+        'PASS - Original target booted from restored EBS and SSM is operational'
+        in (final_ssm_command.stdout | from_json).StandardOutputContent
+      - reconcile_operation.etag is match('^"[^"]+"$')
+    fail_msg: Recovery evidence incomplete; terminal S3 update blocked.
+
+- name: Persist infrastructure RecoveryValidated checkpoint
+  ire_platform.aws.recovery_operation_update:
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    expected_etag: "{{ reconcile_operation.etag }}"
+    expected_phase: HelperAttached
+    next_phase: RecoveryValidated
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: final_phase_update
+  no_log: true
+
+- name: Re-read persisted recovery state
+  ansible.builtin.include_tasks: operation_reconcile.yml
+
+- name: Verify final recovery checkpoint
+  ansible.builtin.assert:
+    that:
+      - final_phase_update.changed | bool
+      - final_phase_update.phase == 'RecoveryValidated'
+      - reconcile_operation.record.phase == 'RecoveryValidated'
+      - recovered_operation_reconciliation.status == 'RecoveryValidated'
+    fail_msg: Final recovery checkpoint not confirmed.
+
+- name: Publish final infrastructure recovery result
+  ansible.builtin.debug:
+    msg:
+      operation_id: "{{ recovered_operation_id }}"
+      execution_id: "{{ recovered_execution_id }}"
+      phase: RecoveryValidated
+      ssm_command_id: "{{ recovered_ssm_validation_command_id }}"
+      infrastructure_recovery: Passed
+      damaged_ssm_agent_remediation: NotTested
