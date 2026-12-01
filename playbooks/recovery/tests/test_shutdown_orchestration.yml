@@ -1,0 +1,47 @@
+---
+- name: Test guarded shutdown orchestration
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    recovered_operation_id: irelabssm190-001
+    recovered_operation_bucket: ire-recovery-integration-781436988948-1796070329
+    recovered_instance_id: i-07020e4d0af6d0a84
+    recovered_helper_instance_id: i-01ef5d069ba7732fd
+    recovered_expected_vpc_id: vpc-04752ba8e7e5085ca
+    recovered_root_volume_id: vol-0255db6b74a3f1764
+    recovered_root_device_name: /dev/xvda
+    recovered_rollback_snapshot_id: snap-0d0f79d7888b349f7
+    recovered_shutdown_execute_approved: false
+
+  tasks:
+    - name: Prepare home-lab AWS authentication
+      ansible.builtin.set_fact:
+        assume_role_aws_auth:
+          region: us-east-1
+          access_key: "{{ lab_credentials.AccessKeyId }}"
+          secret_key: "{{ lab_credentials.SecretAccessKey }}"
+          session_token: "{{ lab_credentials.SessionToken | default('') }}"
+      vars:
+        lab_credentials: >-
+          {{
+            lookup('pipe', 'aws configure export-credentials --format process')
+            | from_json
+          }}
+      no_log: true
+
+    - name: Run assessment-only shutdown orchestration
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: shutdown_orchestration.yml
+
+    - name: Require non-destructive result
+      ansible.builtin.assert:
+        that:
+          - recovered_shutdown_orchestration.status == 'ShutdownAssessmentOnly'
+          - recovered_shutdown_orchestration.decision == 'RequestStop'
+          - not (recovered_shutdown_orchestration.execution_enabled | bool)
+          - not (recovered_shutdown_orchestration.s3_updates_performed | bool)
+          - not (recovered_shutdown_orchestration.ec2_operations_performed | bool)
+        success_msg: "PASS - Guarded shutdown assessment only"

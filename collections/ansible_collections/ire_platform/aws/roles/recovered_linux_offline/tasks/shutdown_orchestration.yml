@@ -1,0 +1,48 @@
+---
+- name: Require shutdown orchestration inputs
+  ansible.builtin.assert:
+    that:
+      - recovered_operation_id is defined
+      - recovered_operation_bucket is defined
+      - recovered_instance_id is defined
+      - recovered_helper_instance_id is defined
+      - recovered_shutdown_execute_approved | default(false) | bool == false
+    fail_msg: >-
+      Assessment-only orchestration requires recovery identity
+      and must not have execution approval enabled.
+
+- name: Reconcile persisted operation ownership
+  ansible.builtin.include_tasks: operation_reconcile.yml
+
+- name: Discover fresh EC2 and EBS state
+  ansible.builtin.include_tasks: recovery_state.yml
+
+- name: Classify current root-volume attachment
+  ansible.builtin.include_tasks: recovery_phase.yml
+
+- name: Validate recovery shutdown decision
+  ansible.builtin.include_tasks: shutdown_decision.yml
+
+- name: Reject unsafe shutdown decisions
+  ansible.builtin.assert:
+    that:
+      - recovered_shutdown_assessment.next_action in
+        ['RequestStop', 'ResumeStop', 'FinalizeStop', 'AlreadyStopped']
+    fail_msg: >-
+      Recovery state is inconsistent. Manual intervention
+      is required before lifecycle execution.
+
+- name: Publish assessment-only shutdown result
+  ansible.builtin.set_fact:
+    recovered_shutdown_orchestration:
+      operation_id: "{{ recovered_operation_id }}"
+      target_instance_id: "{{ recovered_instance_id }}"
+      decision: "{{ recovered_shutdown_assessment.next_action }}"
+      execution_enabled: false
+      s3_updates_performed: false
+      ec2_operations_performed: false
+      status: ShutdownAssessmentOnly
+
+- name: Display shutdown orchestration result
+  ansible.builtin.debug:
+    var: recovered_shutdown_orchestration
