@@ -1,0 +1,122 @@
+---
+- name: Require explicit root-volume detach approval
+  ansible.builtin.assert:
+    that:
+      - recovered_offline_approved | default(false) | bool
+      - recovered_root_detach_approved | default(false) | bool
+      - recovered_execution_id is defined
+      - recovered_operation_id is defined
+      - recovered_operation_bucket is defined
+      - assume_role_aws_auth is defined
+    fail_msg: Root EBS detachment requires explicit authorization.
+
+- name: Reconcile recovery ownership before detachment
+  ansible.builtin.include_tasks: operation_reconcile.yml
+
+- name: Discover fresh EC2 and EBS state
+  ansible.builtin.include_tasks: recovery_state.yml
+
+- name: Classify root-volume attachment
+  ansible.builtin.include_tasks: recovery_phase.yml
+
+- name: Validate rollback snapshot
+  ansible.builtin.include_tasks: recovery_safety.yml
+
+- name: Verify exclusive execution lock
+  ire_platform.aws.recovery_execution_lock:
+    action: verify
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    instance_id: "{{ recovered_instance_id }}"
+    execution_id: "{{ recovered_execution_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_detach_lock
+  changed_when: false
+  no_log: true
+
+- name: Discover recovery helper
+  amazon.aws.ec2_instance_info:
+    instance_ids:
+      - "{{ recovered_helper_instance_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_detach_helper
+  changed_when: false
+  no_log: true
+
+- name: Require exact stopped-target attachment
+  ansible.builtin.assert:
+    that:
+      - recovered_detach_lock.status == 'ExecutionLockVerified'
+      - reconcile_operation.exists | bool
+      - reconcile_claim.exists | bool
+      - reconcile_operation.record.phase == 'TargetStopped'
+      - recovered_operation_reconciliation.status == 'TargetStoppedReconciliationRequired'
+      - reconcile_operation.record.operation_id == recovered_operation_id
+      - reconcile_operation.record.target_instance_id == recovered_instance_id
+      - reconcile_operation.record.root_volume_id == recovered_root_volume_id
+      - reconcile_operation.record.root_device == recovered_root_device_name
+      - reconcile_operation.record.helper_instance_id == recovered_helper_instance_id
+      - reconcile_claim.claim.operation_id == recovered_operation_id
+      - reconcile_claim.claim.status == 'Claimed'
+      - recovered_safety_validation.status == 'RecoverySafetyValidated'
+      - recovered_attachment_phase_assessment.phase == 'TargetStopped'
+      - recovery_state_target.instances[0].state.name == 'stopped'
+      - recovery_state_volume.status == 'in-use'
+      - recovery_state_attachments | length == 1
+      - recovery_state_attachments[0].instance_id == recovered_instance_id
+      - recovery_state_attachments[0].device == recovered_root_device_name
+      - recovery_state_attachments[0].status == 'attached'
+      - recovered_detach_helper.instances | length == 1
+      - recovered_detach_helper.instances[0].instance_id == recovered_helper_instance_id
+      - recovered_detach_helper.instances[0].state.name == 'running'
+      - recovered_detach_helper.instances[0].placement.availability_zone == recovery_state_volume.zone
+    fail_msg: Root EBS detach preconditions failed. No detach permitted.
+
+- name: Detach original root EBS volume
+  amazon.aws.ec2_vol:
+    id: "{{ recovered_root_volume_id }}"
+    instance: None
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_root_detach_result
+
+- name: Wait for original EBS to become available
+  amazon.aws.ec2_vol_info:
+    filters:
+      volume-id: "{{ recovered_root_volume_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_detached_volume
+  changed_when: false
+  until: >-
+    recovered_detached_volume.volumes | length == 1
+    and recovered_detached_volume.volumes[0].status == 'available'
+    and recovered_detached_volume.volumes[0].attachment_set | default([]) | length == 0
+  retries: 30
+  delay: 10
+  no_log: true
+
+- name: Publish verified detached-volume result
+  ansible.builtin.set_fact:
+    recovered_root_detach_assessment:
+      operation_id: "{{ recovered_operation_id }}"
+      execution_id: "{{ recovered_execution_id }}"
+      root_volume_id: "{{ recovered_root_volume_id }}"
+      original_target_id: "{{ recovered_instance_id }}"
+      status: RootVolumeDetached
+      root_volume_available: true
+      helper_attachment_performed: false
+
+- name: Display detached-volume result
+  ansible.builtin.debug:
+    var: recovered_root_detach_assessment
