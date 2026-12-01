@@ -1,0 +1,130 @@
+---
+- name: Require explicit helper attachment authorization
+  ansible.builtin.assert:
+    that:
+      - recovered_offline_approved | default(false) | bool
+      - recovered_helper_attach_approved | default(false) | bool
+      - recovered_execution_id is defined
+      - recovered_helper_device_name is defined
+      - recovered_helper_device_name is match('^/dev/sd[f-p]$')
+      - assume_role_aws_auth is defined
+    fail_msg: Helper attachment requires explicit approval.
+
+- name: Reconcile persisted recovery ownership
+  ansible.builtin.include_tasks: operation_reconcile.yml
+
+- name: Discover target and detached root volume
+  ansible.builtin.include_tasks: recovery_state.yml
+
+- name: Classify detached root-volume phase
+  ansible.builtin.include_tasks: recovery_phase.yml
+
+- name: Revalidate rollback snapshot
+  ansible.builtin.include_tasks: recovery_safety.yml
+
+- name: Verify existing execution ownership
+  ire_platform.aws.recovery_execution_lock:
+    action: verify
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    instance_id: "{{ recovered_instance_id }}"
+    execution_id: "{{ recovered_execution_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: helper_attach_lock
+  changed_when: false
+  no_log: true
+
+- name: Discover helper instance and existing device mappings
+  amazon.aws.ec2_instance_info:
+    instance_ids:
+      - "{{ recovered_helper_instance_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: helper_attach_instance
+  changed_when: false
+  no_log: true
+
+- name: Require exact detached-volume recovery state
+  ansible.builtin.assert:
+    that:
+      - helper_attach_lock.status == 'ExecutionLockVerified'
+      - reconcile_operation.exists | bool
+      - reconcile_claim.exists | bool
+      - reconcile_operation.record.phase == 'TargetStopped'
+      - recovered_operation_reconciliation.status == 'TargetStoppedReconciliationRequired'
+      - reconcile_operation.record.target_instance_id == recovered_instance_id
+      - reconcile_operation.record.root_volume_id == recovered_root_volume_id
+      - reconcile_operation.record.root_device == recovered_root_device_name
+      - reconcile_operation.record.helper_instance_id == recovered_helper_instance_id
+      - reconcile_operation.record.rollback_snapshot_id == recovered_rollback_snapshot_id
+      - reconcile_claim.claim.operation_id == recovered_operation_id
+      - reconcile_claim.claim.status == 'Claimed'
+      - recovered_safety_validation.status == 'RecoverySafetyValidated'
+      - recovered_attachment_phase_assessment.phase == 'DetachedAvailable'
+      - recovery_state_target.instances[0].state.name == 'stopped'
+      - recovery_state_volume.status == 'available'
+      - recovery_state_attachments | length == 0
+      - helper_attach_instance.instances | length == 1
+      - helper_attach_instance.instances[0].instance_id == recovered_helper_instance_id
+      - helper_attach_instance.instances[0].state.name == 'running'
+      - helper_attach_instance.instances[0].placement.availability_zone == recovery_state_volume.zone
+      - helper_attach_instance.instances[0].root_device_name != recovered_helper_device_name
+      - >-
+        recovered_helper_device_name not in
+        (helper_attach_instance.instances[0].block_device_mappings
+        | default([]) | map(attribute='device_name') | list)
+    fail_msg: >-
+      Detached volume, helper identity or device mapping
+      failed validation. Attachment is blocked.
+
+- name: Attach original root volume as helper secondary disk
+  amazon.aws.ec2_vol:
+    id: "{{ recovered_root_volume_id }}"
+    instance: "{{ recovered_helper_instance_id }}"
+    device_name: "{{ recovered_helper_device_name }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: helper_attach_result
+
+- name: Wait for exact helper attachment
+  amazon.aws.ec2_vol_info:
+    filters:
+      volume-id: "{{ recovered_root_volume_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: helper_attached_volume
+  changed_when: false
+  until: >-
+    helper_attached_volume.volumes | length == 1
+    and helper_attached_volume.volumes[0].status == 'in-use'
+    and helper_attached_volume.volumes[0].attachment_set | default([]) | length == 1
+    and helper_attached_volume.volumes[0].attachment_set[0].instance_id == recovered_helper_instance_id
+    and helper_attached_volume.volumes[0].attachment_set[0].device == recovered_helper_device_name
+    and helper_attached_volume.volumes[0].attachment_set[0].status == 'attached'
+  retries: 30
+  delay: 10
+  no_log: true
+
+- name: Publish successful helper attachment
+  ansible.builtin.set_fact:
+    recovered_helper_attach_assessment:
+      operation_id: "{{ recovered_operation_id }}"
+      execution_id: "{{ recovered_execution_id }}"
+      volume_id: "{{ recovered_root_volume_id }}"
+      helper_instance_id: "{{ recovered_helper_instance_id }}"
+      aws_device_name: "{{ recovered_helper_device_name }}"
+      status: HelperVolumeAttached
+      filesystem_modified: false
+
+- name: Display helper attachment result
+  ansible.builtin.debug:
+    var: recovered_helper_attach_assessment
