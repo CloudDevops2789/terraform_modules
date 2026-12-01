@@ -1,0 +1,109 @@
+---
+- name: Require explicit restored target startup approval
+  ansible.builtin.assert:
+    that:
+      - recovered_offline_approved | default(false) | bool
+      - recovered_target_start_approved | default(false) | bool
+      - recovered_execution_id is defined
+      - recovered_root_device_name == '/dev/xvda'
+      - assume_role_aws_auth is defined
+    fail_msg: Restored target startup requires explicit approval.
+
+- name: Reconcile persisted recovery ownership
+  ansible.builtin.include_tasks: operation_reconcile.yml
+
+- name: Discover actual recovery state
+  ansible.builtin.include_tasks: recovery_state.yml
+
+- name: Classify restored root attachment
+  ansible.builtin.include_tasks: recovery_phase.yml
+
+- name: Validate rollback protection
+  ansible.builtin.include_tasks: recovery_safety.yml
+
+- name: Verify existing execution lock
+  ire_platform.aws.recovery_execution_lock:
+    action: verify
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    instance_id: "{{ recovered_instance_id }}"
+    execution_id: "{{ recovered_execution_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: restored_start_lock
+  changed_when: false
+  no_log: true
+
+- name: Validate exact original root restoration
+  ansible.builtin.assert:
+    that:
+      - restored_start_lock.status == 'ExecutionLockVerified'
+      - reconcile_operation.exists | bool
+      - reconcile_claim.exists | bool
+      - reconcile_operation.record.operation_id == recovered_operation_id
+      - reconcile_operation.record.phase == 'HelperAttached'
+      - recovered_operation_reconciliation.status == 'HelperAttachedReconciliationRequired'
+      - reconcile_operation.record.target_instance_id == recovered_instance_id
+      - reconcile_operation.record.helper_instance_id == recovered_helper_instance_id
+      - reconcile_operation.record.root_volume_id == recovered_root_volume_id
+      - reconcile_operation.record.root_device == recovered_root_device_name
+      - reconcile_operation.record.rollback_snapshot_id == recovered_rollback_snapshot_id
+      - reconcile_claim.claim.operation_id == recovered_operation_id
+      - reconcile_claim.claim.target_instance_id == recovered_instance_id
+      - reconcile_claim.claim.status == 'Claimed'
+      - recovered_safety_validation.status == 'RecoverySafetyValidated'
+      - recovered_attachment_phase_assessment.phase == 'TargetStopped'
+      - recovery_state_target.instances | length == 1
+      - recovery_state_target.instances[0].state.name == 'stopped'
+      - recovery_state_target.instances[0].root_device_name == recovered_root_device_name
+      - recovery_state_volume.status == 'in-use'
+      - recovery_state_attachments | length == 1
+      - recovery_state_attachments[0].instance_id == recovered_instance_id
+      - recovery_state_attachments[0].device == recovered_root_device_name
+      - recovery_state_attachments[0].status == 'attached'
+    fail_msg: >-
+      Recovery ownership or original root attachment invalid.
+      Target startup blocked.
+
+- name: Start restored original EC2 and wait for status checks
+  amazon.aws.ec2_instance:
+    instance_ids:
+      - "{{ recovered_instance_id }}"
+    state: started
+    wait: true
+    wait_timeout: 600
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: restored_target_start
+
+- name: Verify target is running after startup
+  amazon.aws.ec2_instance_info:
+    instance_ids:
+      - "{{ recovered_instance_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: restored_target_info
+  changed_when: false
+
+- name: Require running original instance
+  ansible.builtin.assert:
+    that:
+      - restored_target_info.instances | length == 1
+      - restored_target_info.instances[0].instance_id == recovered_instance_id
+      - restored_target_info.instances[0].state.name == 'running'
+    fail_msg: EC2 target did not reach running state.
+
+- name: Publish restored target startup result
+  ansible.builtin.debug:
+    msg:
+      operation_id: "{{ recovered_operation_id }}"
+      execution_id: "{{ recovered_execution_id }}"
+      instance_id: "{{ recovered_instance_id }}"
+      status: OriginalTargetStarted
+      ssm_online_verified: false
