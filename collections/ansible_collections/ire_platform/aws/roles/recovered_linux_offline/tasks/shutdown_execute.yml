@@ -1,0 +1,246 @@
+---
+- name: Require explicit lifecycle execution authorization
+  ansible.builtin.assert:
+    that:
+      - recovered_shutdown_execute_approved | default(false) | bool
+      - recovered_offline_approved | default(false) | bool
+      - recovered_execution_id is defined
+      - recovered_execution_id | string is match('^[A-Za-z0-9_-]{8,128}$')
+      - assume_role_aws_auth is defined
+      - recovered_operation_bucket is defined
+      - recovered_operation_id is defined
+      - recovered_instance_id is defined
+      - recovered_helper_instance_id is defined
+    fail_msg: >-
+      EC2 shutdown is disabled without explicit approval
+      and a valid recovery execution context.
+
+- name: Reconcile operation before shutdown
+  ansible.builtin.include_tasks: operation_reconcile.yml
+
+- name: Discover current EC2 and EBS state
+  ansible.builtin.include_tasks: recovery_state.yml
+
+- name: Classify current attachment state
+  ansible.builtin.include_tasks: recovery_phase.yml
+
+- name: Assess shutdown decision
+  ansible.builtin.include_tasks: shutdown_decision.yml
+
+- name: Validate rollback snapshot
+  ansible.builtin.include_tasks: recovery_safety.yml
+
+- name: Read existing execution lock
+  ire_platform.aws.recovery_execution_lock:
+    action: read
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    instance_id: "{{ recovered_instance_id }}"
+    execution_id: "{{ recovered_execution_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_execution_lock_probe
+  changed_when: false
+  no_log: true
+
+- name: Authorize new shutdown execution
+  ansible.builtin.include_tasks: shutdown_execution_authorization.yml
+
+- name: Atomically acquire execution ownership
+  ire_platform.aws.recovery_execution_lock:
+    action: acquire
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    instance_id: "{{ recovered_instance_id }}"
+    execution_id: "{{ recovered_execution_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_execution_lock_acquired
+  no_log: true
+
+- name: Require successful exclusive lock acquisition
+  ansible.builtin.assert:
+    that:
+      - recovered_execution_lock_acquired.status == 'ExecutionLockAcquired'
+      - recovered_execution_lock_acquired.lock.execution_id == recovered_execution_id
+
+- name: Verify execution ownership after acquisition
+  ire_platform.aws.recovery_execution_lock:
+    action: verify
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    instance_id: "{{ recovered_instance_id }}"
+    execution_id: "{{ recovered_execution_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_execution_lock_verified
+  changed_when: false
+  no_log: true
+
+- name: Reconcile operation under execution ownership
+  ansible.builtin.include_tasks: operation_reconcile.yml
+
+- name: Rediscover target and root volume under execution ownership
+  ansible.builtin.include_tasks: recovery_state.yml
+
+- name: Reclassify attachment under execution ownership
+  ansible.builtin.include_tasks: recovery_phase.yml
+
+- name: Reassess shutdown under execution ownership
+  ansible.builtin.include_tasks: shutdown_decision.yml
+
+- name: Revalidate rollback snapshot under execution ownership
+  ansible.builtin.include_tasks: recovery_safety.yml
+
+- name: Require final pre-transition shutdown state
+  ansible.builtin.assert:
+    that:
+      - recovered_execution_lock_verified.status == 'ExecutionLockVerified'
+      - recovered_operation_reconciliation.status == 'ExistingOperationVerified'
+      - recovered_shutdown_assessment.next_action == 'RequestStop'
+      - recovered_shutdown_assessment.persisted_phase == 'Prepared'
+      - recovered_shutdown_assessment.actual_ec2_state == 'running'
+      - recovered_safety_validation.status == 'RecoverySafetyValidated'
+      - reconcile_operation.exists | bool
+      - reconcile_operation.record.phase == 'Prepared'
+      - reconcile_operation.etag is defined
+    fail_msg: >-
+      Final shutdown state changed after lock acquisition.
+      Preserve the lock and reconcile before retrying.
+
+- name: Persist StopRequested before EC2 shutdown
+  ire_platform.aws.recovery_operation_update:
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    expected_etag: "{{ reconcile_operation.etag }}"
+    expected_phase: Prepared
+    next_phase: StopRequested
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_stop_requested_update
+  no_log: true
+
+- name: Require persisted StopRequested transition
+  ansible.builtin.assert:
+    that:
+      - recovered_stop_requested_update.status == 'Updated'
+      - recovered_stop_requested_update.phase == 'StopRequested'
+
+- name: Reverify exclusive execution ownership before shutdown
+  ire_platform.aws.recovery_execution_lock:
+    action: verify
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    instance_id: "{{ recovered_instance_id }}"
+    execution_id: "{{ recovered_execution_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_execution_lock_before_stop
+  changed_when: false
+  no_log: true
+
+- name: Stop approved recovery target
+  amazon.aws.ec2_instance:
+    instance_ids:
+      - "{{ recovered_instance_id }}"
+    state: stopped
+    wait: true
+    wait_timeout: 600
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  when:
+    - recovered_execution_lock_before_stop.status == 'ExecutionLockVerified'
+    - recovered_shutdown_execute_approved | bool
+  register: recovered_ec2_stop_result
+
+- name: Reconcile persisted operation after shutdown
+  ansible.builtin.include_tasks: operation_reconcile.yml
+
+- name: Rediscover EC2 and EBS state after shutdown
+  ansible.builtin.include_tasks: recovery_state.yml
+
+- name: Reclassify root attachment after shutdown
+  ansible.builtin.include_tasks: recovery_phase.yml
+
+- name: Assess shutdown completion
+  ansible.builtin.include_tasks: shutdown_decision.yml
+
+- name: Require verified stopped state
+  ansible.builtin.assert:
+    that:
+      - recovered_shutdown_assessment.next_action == 'FinalizeStop'
+      - recovered_shutdown_assessment.actual_ec2_state == 'stopped'
+      - recovered_shutdown_assessment.attachment_phase == 'TargetStopped'
+      - reconcile_operation.record.phase == 'StopRequested'
+      - recovered_operation_reconciliation.status == 'StopRequestedReconciliationRequired'
+    fail_msg: >-
+      Target shutdown could not be verified. Keep
+      StopRequested and execution ownership for reconciliation.
+
+- name: Verify execution ownership before final phase update
+  ire_platform.aws.recovery_execution_lock:
+    action: verify
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    instance_id: "{{ recovered_instance_id }}"
+    execution_id: "{{ recovered_execution_id }}"
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  register: recovered_execution_lock_after_stop
+  changed_when: false
+  no_log: true
+
+- name: Persist verified TargetStopped phase
+  ire_platform.aws.recovery_operation_update:
+    bucket: "{{ recovered_operation_bucket }}"
+    operation_id: "{{ recovered_operation_id }}"
+    expected_etag: "{{ reconcile_operation.etag }}"
+    expected_phase: StopRequested
+    next_phase: TargetStopped
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+  when:
+    - recovered_execution_lock_after_stop.status == 'ExecutionLockVerified'
+  register: recovered_target_stopped_update
+  no_log: true
+
+- name: Require persisted shutdown completion
+  ansible.builtin.assert:
+    that:
+      - recovered_target_stopped_update.status == 'Updated'
+      - recovered_target_stopped_update.phase == 'TargetStopped'
+    fail_msg: >-
+      EC2 is stopped but S3 finalization failed.
+      Retain execution ownership and reconcile manually.
+
+- name: Publish guarded shutdown result
+  ansible.builtin.set_fact:
+    recovered_shutdown_execution_result:
+      operation_id: "{{ recovered_operation_id }}"
+      target_instance_id: "{{ recovered_instance_id }}"
+      execution_id: "{{ recovered_execution_id }}"
+      phase: TargetStopped
+      status: ShutdownCompleted
+      lock_retained: true
+      ec2_stop_requested: true
+      root_volume_detached: false
+
+- name: Display shutdown completion
+  ansible.builtin.debug:
+    var: recovered_shutdown_execution_result

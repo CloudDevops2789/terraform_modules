@@ -1,0 +1,31 @@
+---
+- name: Verify shutdown execution is denied by default
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  tasks:
+    - name: Attempt shutdown without approval
+      block:
+        - name: Invoke guarded production shutdown executor
+          ansible.builtin.include_role:
+            name: ire_platform.aws.recovered_linux_offline
+            tasks_from: shutdown_execute.yml
+          vars:
+            recovered_shutdown_execute_approved: false
+            recovered_offline_approved: false
+
+        - name: Reject unexpected execution success
+          ansible.builtin.fail:
+            msg: SECURITY FAILURE - Shutdown executor accepted missing approval
+
+      rescue:
+        - name: Require rejection at the approval gate
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_result is defined
+              - >-
+                'EC2 shutdown is disabled without explicit approval'
+                in (ansible_failed_result.msg | default(''))
+            success_msg: >-
+              PASS - Shutdown rejected before AWS execution
