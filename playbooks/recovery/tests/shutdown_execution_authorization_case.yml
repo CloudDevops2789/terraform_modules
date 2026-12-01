@@ -1,0 +1,50 @@
+---
+- name: Simulate recovery authorization context
+  ansible.builtin.set_fact:
+    recovered_operation_id: test-operation
+    recovered_instance_id: i-0123456789abcdef0
+    recovered_helper_instance_id: i-0abcdef0123456789
+    recovered_execution_id: test-execution-001
+    recovered_shutdown_execute_approved: "{{ scenario.approved | default(true) }}"
+    recovered_operation_reconciliation:
+      status: "{{ scenario.reconciliation | default('ExistingOperationVerified') }}"
+    recovered_execution_lock_probe:
+      exists: "{{ scenario.lock_exists | default(false) }}"
+    recovered_shutdown_assessment:
+      operation_id: test-operation
+      target_instance_id: "{{ scenario.assessed_target | default('i-0123456789abcdef0') }}"
+      next_action: "{{ scenario.decision | default('RequestStop') }}"
+      persisted_phase: "{{ scenario.phase | default('Prepared') }}"
+      actual_ec2_state: running
+      attachment_phase: TargetRunning
+
+- name: Exercise production execution authorization
+  block:
+    - name: Evaluate authorization
+      ansible.builtin.include_role:
+        name: ire_platform.aws.recovered_linux_offline
+        tasks_from: shutdown_execution_authorization.yml
+
+    - name: Require expected successful authorization
+      ansible.builtin.assert:
+        that:
+          - scenario.expected == 'authorized'
+          - recovered_shutdown_execution_authorization.status == 'EligibleForExecutionLockAcquisition'
+          - not (recovered_shutdown_execution_authorization.lock_acquired | bool)
+          - not (recovered_shutdown_execution_authorization.ec2_operations_performed | bool)
+        success_msg: "PASS - {{ scenario.name }} authorized"
+
+  rescue:
+    - name: Require expected authorization rejection
+      ansible.builtin.assert:
+        that:
+          - scenario.expected == 'rejected'
+          - ansible_failed_result is defined
+          - ansible_failed_result.msg is defined
+          - >-
+            'shutdown execution requires explicit approval' in
+            (ansible_failed_result.msg | lower)
+            or
+            'fresh shutdown authorization denied' in
+            (ansible_failed_result.msg | lower)
+        success_msg: "PASS - {{ scenario.name }} rejected"

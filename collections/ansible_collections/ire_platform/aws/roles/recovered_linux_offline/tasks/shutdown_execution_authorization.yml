@@ -1,0 +1,47 @@
+---
+- name: Require explicit shutdown execution approval
+  ansible.builtin.assert:
+    that:
+      - recovered_shutdown_execute_approved | default(false) | bool
+      - recovered_execution_id is defined
+      - recovered_execution_id | string is match('^[A-Za-z0-9_-]{8,128}$')
+      - recovered_operation_reconciliation is defined
+      - recovered_shutdown_assessment is defined
+      - recovered_execution_lock_probe is defined
+    fail_msg: >-
+      Shutdown execution requires explicit approval,
+      valid execution identity and completed assessments.
+
+- name: Require safe fresh execution context
+  ansible.builtin.assert:
+    that:
+      - recovered_operation_reconciliation.status == 'ExistingOperationVerified'
+      - recovered_shutdown_assessment.next_action == 'RequestStop'
+      - recovered_shutdown_assessment.persisted_phase == 'Prepared'
+      - recovered_shutdown_assessment.actual_ec2_state == 'running'
+      - recovered_shutdown_assessment.attachment_phase == 'TargetRunning'
+      - recovered_shutdown_assessment.operation_id == recovered_operation_id
+      - recovered_shutdown_assessment.target_instance_id == recovered_instance_id
+      - recovered_execution_lock_probe.exists is defined
+      - not (recovered_execution_lock_probe.exists | bool)
+      - recovered_instance_id != recovered_helper_instance_id
+    fail_msg: >-
+      Fresh shutdown authorization denied. Existing locks,
+      interrupted operations and inconsistent AWS states
+      require reconciliation.
+
+- name: Publish shutdown execution authorization
+  ansible.builtin.set_fact:
+    recovered_shutdown_execution_authorization:
+      operation_id: "{{ recovered_operation_id }}"
+      target_instance_id: "{{ recovered_instance_id }}"
+      execution_id: "{{ recovered_execution_id }}"
+      decision: RequestStop
+      status: EligibleForExecutionLockAcquisition
+      lock_acquired: false
+      s3_updates_performed: false
+      ec2_operations_performed: false
+
+- name: Display shutdown execution authorization
+  ansible.builtin.debug:
+    var: recovered_shutdown_execution_authorization

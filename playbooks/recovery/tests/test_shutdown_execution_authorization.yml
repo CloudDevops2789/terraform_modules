@@ -1,0 +1,36 @@
+---
+- name: Test guarded shutdown execution authorization
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    scenarios:
+      - name: Approved fresh execution
+        expected: authorized
+
+      - name: Missing shutdown approval
+        approved: false
+        expected: rejected
+
+      - name: Existing execution lock
+        lock_exists: true
+        expected: rejected
+
+      - name: Interrupted shutdown operation
+        decision: ResumeStop
+        reconciliation: StopRequestedReconciliationRequired
+        phase: StopRequested
+        expected: rejected
+
+      - name: Incorrect recovery target
+        assessed_target: i-09999999999999999
+        expected: rejected
+
+  tasks:
+    - name: Exercise execution authorization
+      ansible.builtin.include_tasks: shutdown_execution_authorization_case.yml
+      loop: "{{ scenarios }}"
+      loop_control:
+        loop_var: scenario
+        label: "{{ scenario.name }}"
