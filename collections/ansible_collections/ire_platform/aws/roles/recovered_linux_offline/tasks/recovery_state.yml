@@ -2,11 +2,14 @@
 - name: Validate recovery-state assessment inputs
   ansible.builtin.assert:
     that:
+      - recovered_instance_id is defined
       - recovered_instance_id is match('^i-[0-9a-fA-F]{8,17}$')
+      - recovered_root_volume_id is defined
       - recovered_root_volume_id is match('^vol-[0-9a-fA-F]{8,17}$')
       - recovered_root_device_name is defined
       - recovered_root_device_name | length > 0
       - recovered_expected_vpc_id is defined
+      - recovered_expected_vpc_id is match('^vpc-[0-9a-fA-F]{8,17}$')
       - assume_role_aws_auth is defined
     fail_msg: >-
       Recovery-state assessment requires an explicit target,
