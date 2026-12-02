@@ -29,20 +29,11 @@
           - recovered_helper_attach_approved | bool
         fail_msg: Live helper EBS attachment disabled without both approvals.
 
-    - name: Prepare approved lab AWS authentication
-      ansible.builtin.set_fact:
-        assume_role_aws_auth:
-          region: us-east-1
-          access_key: "{{ lab_credentials.AccessKeyId }}"
-          secret_key: "{{ lab_credentials.SecretAccessKey }}"
-          session_token: "{{ lab_credentials.SessionToken | default('') }}"
+    - name: Assume approved IRE AWS role
+      ansible.builtin.include_role:
+        name: ire_platform.aws.assume_role
       vars:
-        lab_credentials: >-
-          {{
-            lookup('pipe', 'aws configure export-credentials --format process')
-            | from_json
-          }}
-      no_log: true
+        assume_role_application_name: "ire-recovered-ssm"
 
     - name: Execute guarded helper volume attachment
       ansible.builtin.include_role:
