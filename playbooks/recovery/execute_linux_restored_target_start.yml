@@ -5,17 +5,6 @@
   gather_facts: false
 
   vars:
-    recovered_operation_bucket: ire-recovery-integration-781436988948-1796070329
-    recovered_operation_id: irelabssm190-001
-    recovered_execution_id: irelabssm190-execution-001
-    recovered_instance_id: i-07020e4d0af6d0a84
-    recovered_helper_instance_id: i-01ef5d069ba7732fd
-    recovered_root_volume_id: vol-0255db6b74a3f1764
-    recovered_root_device_name: /dev/xvda
-    recovered_helper_device_name: /dev/sdf
-    recovered_expected_vpc_id: vpc-04752ba8e7e5085ca
-    recovered_rollback_snapshot_id: snap-0d0f79d7888b349f7
-
     recovered_offline_approved: >-
       {{ lookup('env', 'IRE_OFFLINE_APPROVED') | default('false', true) | bool }}
     recovered_target_start_approved: >-
