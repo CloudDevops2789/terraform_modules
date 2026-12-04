@@ -1,0 +1,280 @@
+---
+- name: Prepare recovered Linux root volume
+  module_defaults:
+    group/amazon.aws.aws:
+      region: "{{ assume_role_aws_auth.region }}"
+      access_key: "{{ assume_role_aws_auth.access_key }}"
+      secret_key: "{{ assume_role_aws_auth.secret_key }}"
+      session_token: "{{ assume_role_aws_auth.session_token }}"
+
+  block:
+    - name: Discover target and helper instances
+      amazon.aws.ec2_instance_info:
+        instance_ids:
+          - "{{ recovered_instance_id }}"
+          - "{{ recovered_helper_instance_id }}"
+      register: recovery_instances
+
+    - name: Identify target and helper
+      ansible.builtin.set_fact:
+        recovery_target: >-
+          {{
+            recovery_instances.instances
+            | selectattr('instance_id', 'equalto', recovered_instance_id)
+            | first
+          }}
+        recovery_helper: >-
+          {{
+            recovery_instances.instances
+            | selectattr('instance_id', 'equalto', recovered_helper_instance_id)
+            | first
+          }}
+
+    - name: Validate target and helper
+      ansible.builtin.assert:
+        that:
+          - recovered_instance_id != recovered_helper_instance_id
+          - recovery_target.root_device_type == 'ebs'
+          - recovery_target.vpc_id == recovered_expected_vpc_id
+          - recovery_target.state.name in ['running', 'stopped', 'stopping']
+          - recovery_helper.state.name == 'running'
+          - recovery_target.placement.availability_zone ==
+            recovery_helper.placement.availability_zone
+        fail_msg: Invalid target or helper configuration.
+
+    - name: Discover original root mapping
+      ansible.builtin.set_fact:
+        recovery_root_mappings: >-
+          {{
+            recovery_target.block_device_mappings
+            | selectattr('device_name', 'equalto', recovery_target.root_device_name)
+            | list
+          }}
+
+    - name: Discover existing offline recovery volume
+      amazon.aws.ec2_vol_info:
+        filters:
+          "tag:IRERecoveryTarget": "{{ recovered_instance_id }}"
+      register: recovery_tagged_volumes
+
+    - name: Require unambiguous recovery volume
+      ansible.builtin.assert:
+        that:
+          - recovery_root_mappings | length <= 1
+          - recovery_tagged_volumes.volumes | length <= 1
+          - recovery_root_mappings | length == 1 or
+            recovery_tagged_volumes.volumes | length == 1
+        fail_msg: Unable to identify a unique recovery root volume.
+
+    - name: Capture fresh recovery metadata
+      ansible.builtin.set_fact:
+        recovery_volume_id: "{{ recovery_root_mappings[0].ebs.volume_id }}"
+        recovery_root_device: "{{ recovery_target.root_device_name }}"
+        recovery_delete_on_termination: >-
+          {{ recovery_root_mappings[0].ebs.delete_on_termination }}
+        recovery_original_power_state: "{{ recovery_target.state.name }}"
+        recovery_snapshot_id: ""
+      when: recovery_tagged_volumes.volumes | length == 0
+
+    - name: Recover existing attachment metadata
+      ansible.builtin.set_fact:
+        recovery_volume_id: "{{ recovery_tagged_volumes.volumes[0].id }}"
+        recovery_root_device: >-
+          {{ recovery_tagged_volumes.volumes[0].tags.IREOriginalRootDevice }}
+        recovery_delete_on_termination: >-
+          {{ recovery_tagged_volumes.volumes[0].tags.IREOriginalDeleteOnTermination | bool }}
+        recovery_original_power_state: >-
+          {{ recovery_tagged_volumes.volumes[0].tags.IREOriginalPowerState }}
+        recovery_snapshot_id: >-
+          {{ recovery_tagged_volumes.volumes[0].tags.IRERollbackSnapshot }}
+      when: recovery_tagged_volumes.volumes | length == 1
+
+    - name: Discover recovery volume
+      amazon.aws.ec2_vol_info:
+        filters:
+          volume-id: "{{ recovery_volume_id }}"
+      register: recovery_volume_info
+
+    - name: Capture current attachment
+      ansible.builtin.set_fact:
+        recovery_disk: "{{ recovery_volume_info.volumes[0] }}"
+        recovery_attachments: >-
+          {{ recovery_volume_info.volumes[0].attachment_set | default([]) }}
+
+    - name: Validate recovery disk identity
+      ansible.builtin.assert:
+        that:
+          - recovery_volume_info.volumes | length == 1
+          - recovery_root_device == recovery_target.root_device_name
+          - recovery_disk.zone == recovery_target.placement.availability_zone
+          - recovery_root_mappings | length == 0 or
+            recovery_root_mappings[0].ebs.volume_id == recovery_volume_id
+          - recovery_attachments | length <= 1
+          - recovery_attachments | length == 0 or
+            recovery_attachments[0].instance_id in
+            [recovered_instance_id, recovered_helper_instance_id]
+          - recovery_attachments | length == 0 or
+            recovery_attachments[0].status == 'attached'
+          - recovery_attachments | length == 0 or
+            recovery_attachments[0].instance_id != recovered_instance_id or
+            recovery_attachments[0].device == recovery_root_device
+          - recovery_tagged_volumes.volumes | length == 0 or
+            recovery_disk.tags.IRERecoveryHelper == recovered_helper_instance_id
+          - recovery_root_mappings | length == 1 or
+            recovery_target.state.name == 'stopped'
+        fail_msg: Recovery volume identity or attachment mismatch.
+
+    - name: Identify current attachment owner
+      ansible.builtin.set_fact:
+        recovery_attachment_owner: >-
+          {{
+            recovery_attachments[0].instance_id
+            if recovery_attachments | length == 1
+            else ''
+          }}
+
+    - name: Discover free helper attachment slots
+      ansible.builtin.set_fact:
+        recovery_helper_free_devices: >-
+          {{
+            recovered_helper_device_candidates
+            | difference(
+                recovery_helper.block_device_mappings
+                | map(attribute='device_name')
+                | map('regex_replace', '^/dev/xvd', '/dev/sd')
+                | list
+              )
+            | sort
+          }}
+
+    - name: Require available helper attachment slot
+      ansible.builtin.assert:
+        that:
+          - recovery_helper_free_devices | length > 0 or
+            recovery_attachment_owner == recovered_helper_instance_id
+        fail_msg: No free helper attachment slot.
+
+    - name: Select helper attachment device
+      ansible.builtin.set_fact:
+        recovery_helper_device: >-
+          {{
+            recovery_attachments[0].device
+            if recovery_attachment_owner == recovered_helper_instance_id
+            else recovery_helper_free_devices | first
+          }}
+
+    - name: Stop target when necessary
+      amazon.aws.ec2_instance:
+        instance_ids:
+          - "{{ recovered_instance_id }}"
+        state: stopped
+        wait: true
+        wait_timeout: "{{ recovered_instance_wait_timeout }}"
+      when: recovery_target.state.name != 'stopped'
+
+    - name: Create rollback snapshot when required
+      amazon.aws.ec2_snapshot:
+        volume_id: "{{ recovery_volume_id }}"
+        description: IRE offline SSM recovery rollback
+        snapshot_tags:
+          Name: "ire-ssm-rollback-{{ recovered_instance_id }}"
+          Purpose: OfflineSSMRecoveryRollback
+          RecoveryInstanceId: "{{ recovered_instance_id }}"
+        state: present
+        wait: true
+        wait_timeout: "{{ recovered_snapshot_wait_timeout }}"
+      register: recovery_snapshot
+      when: recovery_snapshot_id | length == 0
+
+    - name: Capture new rollback snapshot ID
+      ansible.builtin.set_fact:
+        recovery_snapshot_id: "{{ recovery_snapshot.snapshot_id }}"
+      when: recovery_snapshot is not skipped
+
+    - name: Verify rollback snapshot
+      amazon.aws.ec2_snapshot_info:
+        snapshot_ids:
+          - "{{ recovery_snapshot_id }}"
+      register: recovery_snapshot_info
+
+    - name: Require completed rollback snapshot
+      ansible.builtin.assert:
+        that:
+          - recovery_snapshot_info.snapshots | length == 1
+          - recovery_snapshot_info.snapshots[0].state == 'completed'
+          - recovery_snapshot_info.snapshots[0].volume_id == recovery_volume_id
+        fail_msg: Valid rollback snapshot required.
+
+    - name: Preserve original recovery metadata
+      amazon.aws.ec2_tag:
+        resource: "{{ recovery_volume_id }}"
+        state: present
+        purge_tags: false
+        tags:
+          IRERecoveryTarget: "{{ recovered_instance_id }}"
+          IRERecoveryHelper: "{{ recovered_helper_instance_id }}"
+          IREOriginalRootDevice: "{{ recovery_root_device }}"
+          IREOriginalDeleteOnTermination: >-
+            {{ recovery_delete_on_termination | string | lower }}
+          IREOriginalPowerState: "{{ recovery_original_power_state }}"
+          IRERollbackSnapshot: "{{ recovery_snapshot_id }}"
+
+    - name: Detach root volume from target
+      amazon.aws.ec2_vol:
+        id: "{{ recovery_volume_id }}"
+        instance: "None"
+      when: recovery_attachment_owner == recovered_instance_id
+
+    - name: Wait for volume availability
+      amazon.aws.ec2_vol_info:
+        filters:
+          volume-id: "{{ recovery_volume_id }}"
+      register: recovery_available_volume
+      until:
+        - recovery_available_volume.volumes | length == 1
+        - recovery_available_volume.volumes[0].status == 'available'
+        - recovery_available_volume.volumes[0].attachment_set | default([]) | length == 0
+      retries: "{{ recovered_volume_wait_retries }}"
+      delay: "{{ recovered_volume_wait_delay }}"
+      when: recovery_attachment_owner != recovered_helper_instance_id
+
+    - name: Attach root volume to helper
+      amazon.aws.ec2_vol:
+        id: "{{ recovery_volume_id }}"
+        instance: "{{ recovered_helper_instance_id }}"
+        device_name: "{{ recovery_helper_device }}"
+        delete_on_termination: false
+      when: recovery_attachment_owner != recovered_helper_instance_id
+
+    - name: Verify helper attachment
+      amazon.aws.ec2_vol_info:
+        filters:
+          volume-id: "{{ recovery_volume_id }}"
+      register: recovery_attached_volume
+      until:
+        - recovery_attached_volume.volumes | length == 1
+        - recovery_attached_volume.volumes[0].status == 'in-use'
+        - recovery_attached_volume.volumes[0].attachment_set | length == 1
+        - recovery_attached_volume.volumes[0].attachment_set[0].instance_id ==
+          recovered_helper_instance_id
+        - recovery_attached_volume.volumes[0].attachment_set[0].device ==
+          recovery_helper_device
+        - recovery_attached_volume.volumes[0].attachment_set[0].status == 'attached'
+      retries: "{{ recovered_volume_wait_retries }}"
+      delay: "{{ recovered_volume_wait_delay }}"
+
+    - name: Publish recovery metadata to AAP
+      ansible.builtin.set_stats:
+        data:
+          linux_recovery:
+            target_instance_id: "{{ recovered_instance_id }}"
+            helper_instance_id: "{{ recovered_helper_instance_id }}"
+            root_volume_id: "{{ recovery_volume_id }}"
+            original_root_device: "{{ recovery_root_device }}"
+            original_delete_on_termination: "{{ recovery_delete_on_termination }}"
+            original_power_state: "{{ recovery_original_power_state }}"
+            helper_device: "{{ recovery_helper_device }}"
+            rollback_snapshot_id: "{{ recovery_snapshot_id }}"
+            region: "{{ assume_role_aws_auth.region }}"
+        per_host: false
+        aggregate: false

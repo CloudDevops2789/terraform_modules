@@ -1,0 +1,18 @@
+---
+recovered_snapshot_wait_timeout: 1800
+recovered_instance_wait_timeout: 600
+recovered_volume_wait_retries: 30
+recovered_volume_wait_delay: 10
+
+recovered_helper_device_candidates:
+  - /dev/sdf
+  - /dev/sdg
+  - /dev/sdh
+  - /dev/sdi
+  - /dev/sdj
+  - /dev/sdk
+  - /dev/sdl
+  - /dev/sdm
+  - /dev/sdn
+  - /dev/sdo
+  - /dev/sdp
