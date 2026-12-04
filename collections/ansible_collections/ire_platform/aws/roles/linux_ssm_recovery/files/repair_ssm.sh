@@ -396,6 +396,24 @@ systemctl --root="$ROOT" enable amazon-ssm-agent.service
 
 echo "===== CONFIGURE SSM USER SUDO ====="
 
+SUDOERS="$ROOT/etc/sudoers"
+
+[[ -f "$SUDOERS" ]] || fail "Target sudoers file missing"
+
+if ! grep -Eq "^[[:space:]]*(@includedir|#includedir)[[:space:]]+/etc/sudoers\.d/?([[:space:]]|$)" "$SUDOERS"; then
+    echo "Enabling sudoers.d directory inclusion"
+    cp -p "$SUDOERS" "$WORK/sudoers.original"
+    printf "\n#includedir /etc/sudoers.d\n" >> "$SUDOERS"
+
+    if ! chroot "$ROOT" /usr/sbin/visudo -c; then
+        cp -p "$WORK/sudoers.original" "$SUDOERS"
+        fail "Sudoers validation failed; original configuration restored"
+    fi
+else
+    echo "Sudoers directory inclusion already enabled"
+fi
+
+
 install -d -m 0750 "$ROOT/etc/sudoers.d"
 
 printf '%s\n' 'ssm-user ALL=(ALL) NOPASSWD:ALL' \
