@@ -52,4 +52,18 @@ for TOOL in "${!REQUIRED_TOOLS[@]}"; do
     }
 done
 
+if ! command -v gpg-agent >/dev/null 2>&1; then
+    echo "Installing full GnuPG functionality"
+    if rpm -q gnupg2-minimal >/dev/null 2>&1; then
+        dnf swap -y gnupg2-minimal gnupg2-full
+    else
+        dnf install -y gnupg2
+    fi
+fi
+
+command -v gpg-agent >/dev/null 2>&1 || {
+    echo "ERROR: gpg-agent unavailable"
+    exit 1
+}
+
 echo "HELPER_DEPENDENCIES_READY"
