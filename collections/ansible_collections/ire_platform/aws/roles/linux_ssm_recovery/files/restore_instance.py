@@ -415,7 +415,35 @@ def profile_ready():
     )
 
 
-wait_until("Waiting for IAM profile association", profile_ready)
+
+def profile_requested():
+    associations = ec2.describe_iam_instance_profile_associations(
+        Filters=[{"Name": "instance-id", "Values": [target]}]
+    )["IamInstanceProfileAssociations"]
+
+    active = [
+        item for item in associations
+        if item["State"] in ["associating", "associated"]
+    ]
+
+    require(
+        not active or (
+            len(active) == 1
+            and active[0]["IamInstanceProfile"]["Arn"] == profile_arn
+        ),
+        "Conflicting IAM profile association"
+    )
+
+    return len(active) == 1
+
+
+wait_until(
+    "Verifying requested IAM profile before startup",
+    profile_requested,
+    attempts=30,
+    delay=5
+)
+
 
 log("===== START RECOVERED INSTANCE =====")
 
@@ -433,6 +461,14 @@ wait_until(
     "Waiting for EC2 running state",
     lambda: instance(target)["State"]["Name"] == "running"
 )
+
+log("===== CONFIRM IAM PROFILE AFTER STARTUP =====")
+
+wait_until(
+    "Waiting for IAM profile association",
+    profile_ready
+)
+
 
 log("===== VALIDATE EC2 HEALTH =====")
 
