@@ -60,7 +60,7 @@
           {{
             {
               'helper': recovered_helper_instance_id,
-              'script': 'printf %s ' + ((lookup('file', role_path + '/files/prepare_helper.sh') + '\n' + lookup('file', role_path + '/files/repair_ssm.sh')) | b64encode) + ' | base64 -d | bash -s -- ' + recovery_volume_id
+              'script': 'printf %s ' + (([lookup('file', role_path + '/files/prepare_helper.sh'), lookup('file', role_path + '/files/repair_ssm.sh')] | join('%c' | format(10))) | b64encode) + ' | base64 -d | bash -s -- ' + recovery_volume_id + ' ' + (lookup('file', role_path + '/files/amazon-ssm-agent.gpg') | b64encode)
             } | to_json
           }}
       register: recovery_ssm_command

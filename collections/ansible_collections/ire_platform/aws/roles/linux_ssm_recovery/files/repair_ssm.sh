@@ -343,17 +343,7 @@ curl -fSL --retry 3 \
 
 KEY_FINGERPRINT=1C5B395CBE5E74E2F1CA21592784DBF388D19D46
 
-curl -fSL --retry 3 \
-  "https://docs.aws.amazon.com/systems-manager/latest/userguide/verify-agent-signature.html" \
-  -o "$PACKAGE_DIR/aws-signing-document.html"
-
-sed -n "/-----BEGIN PGP PUBLIC KEY BLOCK-----/,/-----END PGP PUBLIC KEY BLOCK-----/p" \
-  "$PACKAGE_DIR/aws-signing-document.html" | \
-  sed "s/<[^>]*>//g" | \
-  awk "/-----BEGIN PGP PUBLIC KEY BLOCK-----/{found=1} found{print} /-----END PGP PUBLIC KEY BLOCK-----/{exit}" \
-  > "$PACKAGE_DIR/amazon-ssm-agent.gpg"
-
-[[ -s "$PACKAGE_DIR/amazon-ssm-agent.gpg" ]] || fail "AWS signing key extraction failed"
+printf "%s" "$2" | base64 -d > "$PACKAGE_DIR/amazon-ssm-agent.gpg"
 
 gpg --homedir "$PACKAGE_DIR/gnupg" \
   --batch --import \
