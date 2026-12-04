@@ -23,64 +23,87 @@
   ansible.builtin.set_fact:
     recovery_volume_id: "{{ recovery_volume.volumes[0].id }}"
 
-- name: Execute offline repair through SSM
+- name: Execute offline remediation through SSM
   environment:
     AWS_ACCESS_KEY_ID: "{{ assume_role_aws_auth.access_key }}"
     AWS_SECRET_ACCESS_KEY: "{{ assume_role_aws_auth.secret_key }}"
     AWS_SESSION_TOKEN: "{{ assume_role_aws_auth.session_token }}"
     AWS_DEFAULT_REGION: "{{ assume_role_aws_auth.region }}"
-    AWS_PAGER: ""
+
   block:
-    - name: Submit remediation script
+    - name: Submit remediation scripts using Boto3
       ansible.builtin.command:
         argv:
-          - aws
-          - ssm
-          - send-command
-          - --instance-ids
-          - "{{ recovered_helper_instance_id }}"
-          - --document-name
-          - AWS-RunShellScript
-          - --parameters
-          - >-
-            {{
-              {
-                'commands': [
-                  'bash -s -- ' + recovery_volume_id + " <<'IRE_REPAIR'\n"
-                  + lookup('file', role_path + '/files/prepare_helper.sh')
-                  + '\n'
-                  + lookup('file', role_path + '/files/repair_ssm.sh')
-                  + '\nIRE_REPAIR'
-                ],
-                'executionTimeout': ['1800']
-              } | to_json
-            }}
-          - --query
-          - Command.CommandId
-          - --output
-          - text
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - |
+            import boto3
+            import json
+            import sys
+
+            payload = json.load(sys.stdin)
+            client = boto3.client("ssm")
+
+            response = client.send_command(
+                InstanceIds=[payload["helper"]],
+                DocumentName="AWS-RunShellScript",
+                Parameters={
+                    "commands": [payload["script"]],
+                    "executionTimeout": ["1800"]
+                },
+                TimeoutSeconds=120
+            )
+
+            print(response["Command"]["CommandId"])
+
+        stdin: >-
+          {{
+            {
+              'helper': recovered_helper_instance_id,
+              'script':
+                'bash -s -- ' + recovery_volume_id
+                + " <<'IRE_REPAIR'\n"
+                + lookup('file', role_path + '/files/prepare_helper.sh')
+                + '\n'
+                + lookup('file', role_path + '/files/repair_ssm.sh')
+                + '\nIRE_REPAIR'
+            } | to_json
+          }}
       register: recovery_ssm_command
+
+    - name: Display SSM command ID
+      ansible.builtin.debug:
+        msg: "{{ recovery_ssm_command.stdout | trim }}"
 
     - name: Wait for remediation completion
       ansible.builtin.command:
         argv:
-          - aws
-          - ssm
-          - get-command-invocation
-          - --command-id
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - |
+            import boto3
+            import json
+            import sys
+
+            client = boto3.client("ssm")
+
+            try:
+                result = client.get_command_invocation(
+                    CommandId=sys.argv[1],
+                    InstanceId=sys.argv[2]
+                )
+                print(json.dumps(result, default=str))
+            except client.exceptions.InvocationDoesNotExist:
+                print(json.dumps({"Status": "Pending"}))
           - "{{ recovery_ssm_command.stdout | trim }}"
-          - --instance-id
           - "{{ recovered_helper_instance_id }}"
-          - --output
-          - json
       register: recovery_ssm_result
       changed_when: false
-      failed_when: false
       until: >-
         recovery_ssm_result.rc == 0 and
         (recovery_ssm_result.stdout | from_json).Status
         in ['Success', 'Failed', 'Cancelled', 'TimedOut']
-      retries: 180
+      retries: 200
       delay: 10
 
     - name: Display remediation output
@@ -93,5 +116,16 @@
       ansible.builtin.assert:
         that:
           - (recovery_ssm_result.stdout | from_json).Status == 'Success'
+          - (recovery_ssm_result.stdout | from_json).ResponseCode == 0
           - "'OFFLINE_SSM_REMEDIATION_SUCCESS' in
             (recovery_ssm_result.stdout | from_json).StandardOutputContent"
+
+    - name: Publish remediation result
+      ansible.builtin.set_stats:
+        data:
+          linux_ssm_remediation:
+            root_volume_id: "{{ recovery_volume_id }}"
+            helper_instance_id: "{{ recovered_helper_instance_id }}"
+            status: successful
+        per_host: false
+        aggregate: false
