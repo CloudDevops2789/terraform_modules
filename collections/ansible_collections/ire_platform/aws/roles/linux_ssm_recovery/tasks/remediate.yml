@@ -1,0 +1,97 @@
+---
+- name: Discover recovery volume from EBS metadata
+  amazon.aws.ec2_vol_info:
+    region: "{{ assume_role_aws_auth.region }}"
+    access_key: "{{ assume_role_aws_auth.access_key }}"
+    secret_key: "{{ assume_role_aws_auth.secret_key }}"
+    session_token: "{{ assume_role_aws_auth.session_token }}"
+    filters:
+      "tag:IRERecoveryTarget": "{{ recovered_instance_id }}"
+      "tag:IRERecoveryHelper": "{{ recovered_helper_instance_id }}"
+  register: recovery_volume
+
+- name: Verify recovery volume attached to helper
+  ansible.builtin.assert:
+    that:
+      - recovery_volume.volumes | length == 1
+      - recovery_volume.volumes[0].attachment_set | length == 1
+      - recovery_volume.volumes[0].attachment_set[0].instance_id ==
+        recovered_helper_instance_id
+      - recovery_volume.volumes[0].attachment_set[0].status == 'attached'
+
+- name: Capture recovery volume ID
+  ansible.builtin.set_fact:
+    recovery_volume_id: "{{ recovery_volume.volumes[0].id }}"
+
+- name: Execute offline repair through SSM
+  environment:
+    AWS_ACCESS_KEY_ID: "{{ assume_role_aws_auth.access_key }}"
+    AWS_SECRET_ACCESS_KEY: "{{ assume_role_aws_auth.secret_key }}"
+    AWS_SESSION_TOKEN: "{{ assume_role_aws_auth.session_token }}"
+    AWS_DEFAULT_REGION: "{{ assume_role_aws_auth.region }}"
+    AWS_PAGER: ""
+  block:
+    - name: Submit remediation script
+      ansible.builtin.command:
+        argv:
+          - aws
+          - ssm
+          - send-command
+          - --instance-ids
+          - "{{ recovered_helper_instance_id }}"
+          - --document-name
+          - AWS-RunShellScript
+          - --parameters
+          - >-
+            {{
+              {
+                'commands': [
+                  'bash -s -- ' + recovery_volume_id + " <<'IRE_REPAIR'\n"
+                  + lookup('file', role_path + '/files/prepare_helper.sh')
+                  + '\n'
+                  + lookup('file', role_path + '/files/repair_ssm.sh')
+                  + '\nIRE_REPAIR'
+                ],
+                'executionTimeout': ['1800']
+              } | to_json
+            }}
+          - --query
+          - Command.CommandId
+          - --output
+          - text
+      register: recovery_ssm_command
+
+    - name: Wait for remediation completion
+      ansible.builtin.command:
+        argv:
+          - aws
+          - ssm
+          - get-command-invocation
+          - --command-id
+          - "{{ recovery_ssm_command.stdout | trim }}"
+          - --instance-id
+          - "{{ recovered_helper_instance_id }}"
+          - --output
+          - json
+      register: recovery_ssm_result
+      changed_when: false
+      failed_when: false
+      until: >-
+        recovery_ssm_result.rc == 0 and
+        (recovery_ssm_result.stdout | from_json).Status
+        in ['Success', 'Failed', 'Cancelled', 'TimedOut']
+      retries: 180
+      delay: 10
+
+    - name: Display remediation output
+      ansible.builtin.debug:
+        msg:
+          - "{{ (recovery_ssm_result.stdout | from_json).StandardOutputContent }}"
+          - "{{ (recovery_ssm_result.stdout | from_json).StandardErrorContent }}"
+
+    - name: Verify successful remediation
+      ansible.builtin.assert:
+        that:
+          - (recovery_ssm_result.stdout | from_json).Status == 'Success'
+          - "'OFFLINE_SSM_REMEDIATION_SUCCESS' in
+            (recovery_ssm_result.stdout | from_json).StandardOutputContent"
