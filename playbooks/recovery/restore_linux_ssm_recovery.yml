@@ -1,0 +1,17 @@
+---
+- name: Restore recovered Linux EC2 and validate SSM
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  tasks:
+    - name: Assume approved IRE AWS role
+      ansible.builtin.include_role:
+        name: ire_platform.aws.assume_role
+      vars:
+        assume_role_application_name: ire-recovered-ssm
+
+    - name: Restore recovered Linux instance
+      ansible.builtin.import_role:
+        name: ire_platform.aws.linux_ssm_recovery
+        tasks_from: restore
