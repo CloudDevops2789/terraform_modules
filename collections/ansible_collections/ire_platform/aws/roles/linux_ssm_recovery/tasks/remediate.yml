@@ -60,13 +60,7 @@
           {{
             {
               'helper': recovered_helper_instance_id,
-              'script':
-                'bash -s -- ' + recovery_volume_id
-                + " <<'IRE_REPAIR'\n"
-                + lookup('file', role_path + '/files/prepare_helper.sh')
-                + '\n'
-                + lookup('file', role_path + '/files/repair_ssm.sh')
-                + '\nIRE_REPAIR'
+              'script': 'printf %s ' + ((lookup('file', role_path + '/files/prepare_helper.sh') + '\n' + lookup('file', role_path + '/files/repair_ssm.sh')) | b64encode) + ' | base64 -d | bash -s -- ' + recovery_volume_id
             } | to_json
           }}
       register: recovery_ssm_command

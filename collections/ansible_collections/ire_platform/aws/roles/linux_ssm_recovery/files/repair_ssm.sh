@@ -333,19 +333,27 @@ chmod 0700 "$PACKAGE_DIR/gnupg"
 
 BASE_URL="https://s3.amazonaws.com/ec2-downloads-windows/SSMAgent/latest/$PACKAGE_ARCH"
 
-curl -fsSL --retry 3 \
+curl -fSL --retry 3 \
   "$BASE_URL/amazon-ssm-agent.rpm" \
   -o "$PACKAGE_DIR/amazon-ssm-agent.rpm"
 
-curl -fsSL --retry 3 \
+curl -fSL --retry 3 \
   "$BASE_URL/amazon-ssm-agent.rpm.sig" \
   -o "$PACKAGE_DIR/amazon-ssm-agent.rpm.sig"
 
 KEY_FINGERPRINT=1C5B395CBE5E74E2F1CA21592784DBF388D19D46
 
-curl -fsSL --retry 3 \
-  "https://keys.openpgp.org/vks/v1/by-fingerprint/$KEY_FINGERPRINT" \
-  -o "$PACKAGE_DIR/amazon-ssm-agent.gpg"
+curl -fSL --retry 3 \
+  "https://docs.aws.amazon.com/systems-manager/latest/userguide/verify-agent-signature.html" \
+  -o "$PACKAGE_DIR/aws-signing-document.html"
+
+sed -n "/-----BEGIN PGP PUBLIC KEY BLOCK-----/,/-----END PGP PUBLIC KEY BLOCK-----/p" \
+  "$PACKAGE_DIR/aws-signing-document.html" | \
+  sed "s/<[^>]*>//g" | \
+  awk "/-----BEGIN PGP PUBLIC KEY BLOCK-----/{found=1} found{print} /-----END PGP PUBLIC KEY BLOCK-----/{exit}" \
+  > "$PACKAGE_DIR/amazon-ssm-agent.gpg"
+
+[[ -s "$PACKAGE_DIR/amazon-ssm-agent.gpg" ]] || fail "AWS signing key extraction failed"
 
 gpg --homedir "$PACKAGE_DIR/gnupg" \
   --batch --import \
