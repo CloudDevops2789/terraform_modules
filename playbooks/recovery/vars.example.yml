@@ -1,0 +1,11 @@
+---
+ire_controller_organization: "REPLACE_ORGANIZATION"
+ire_controller_project: "REPLACE_PROJECT"
+ire_controller_inventory: "REPLACE_LOCALHOST_INVENTORY"
+ire_controller_execution_environment: "REPLACE_EXECUTION_ENVIRONMENT"
+ire_controller_aws_credential: "REPLACE_AWS_CREDENTIAL"
+ire_aws_account_id: "REPLACE_12_DIGIT_ACCOUNT"
+ire_aws_region: "REPLACE_REGION"
+ire_recovery_role_arn: "REPLACE_ROLE_ARN"
+ire_recovery_vpc_id: "REPLACE_VPC_ID"
+ire_recovery_instance_profile_name: "REPLACE_PROFILE_NAME"
