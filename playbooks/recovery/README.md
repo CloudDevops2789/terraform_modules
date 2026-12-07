@@ -36,14 +36,14 @@ All three playbooks invoke `ire_platform.aws.assume_role`. The controller AWS cr
 
 ## Controller configuration as code
 
-Use `controller/recovery/configure_job_templates.yml` with a populated copy of `controller/recovery/vars.example.yml`. Existing controller organization, project, localhost inventory, AWS credential and execution environment must already exist. Synchronize the project with the approved recovery implementation before provisioning templates.
+Use `playbooks/recovery/configure_job_templates.yml` with a populated copy of `playbooks/recovery/vars.example.yml`. Existing controller organization, project, localhost inventory, AWS credential and execution environment must already exist. Synchronize the project with the approved recovery implementation before provisioning templates.
 
 ```bash
 ansible-galaxy collection install awx.awx:23.6.0
-cp controller/recovery/vars.example.yml /secure/path/recovery-vars.yml
+cp playbooks/recovery/vars.example.yml /secure/path/recovery-vars.yml
 # Populate the copied file with approved environment values.
 # Supply CONTROLLER_HOST and CONTROLLER_OAUTH_TOKEN through approved secret handling.
-ansible-playbook -i localhost, controller/recovery/configure_job_templates.yml \
+ansible-playbook -i localhost, playbooks/recovery/configure_job_templates.yml \
   -e @/secure/path/recovery-vars.yml
 ```
 
