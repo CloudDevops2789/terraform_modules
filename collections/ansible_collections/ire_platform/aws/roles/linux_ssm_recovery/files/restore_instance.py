@@ -335,6 +335,197 @@ ec2.get_waiter("instance_status_ok").wait(
 
 log("EC2 health checks passed")
 
+def collect_ssm_registration_diagnostics():
+    """Collect read-only AWS diagnostics without masking recovery failure."""
+
+    log("===== SSM REGISTRATION FAILURE DIAGNOSTICS =====")
+
+    def collect(label, operation):
+        log("----- " + label + " -----")
+        try:
+            result = operation()
+            log(json.dumps(result, indent=2, default=str))
+            return result
+        except Exception as exc:
+            log("Diagnostic unavailable: " + str(exc))
+            return None
+
+    def instance_summary():
+        info = instance(target)
+        return {
+            "InstanceId": info["InstanceId"],
+            "State": info.get("State"),
+            "VpcId": info.get("VpcId"),
+            "SubnetId": info.get("SubnetId"),
+            "PrivateIpAddress": info.get("PrivateIpAddress"),
+            "PublicIpAddress": info.get("PublicIpAddress"),
+            "SecurityGroups": info.get("SecurityGroups", []),
+            "IamInstanceProfile": info.get("IamInstanceProfile"),
+            "MetadataOptions": info.get("MetadataOptions")
+        }
+
+    collect("EC2 instance configuration", instance_summary)
+
+    collect(
+        "EC2 health status",
+        lambda: ec2.describe_instance_status(
+            InstanceIds=[target],
+            IncludeAllInstances=True
+        )["InstanceStatuses"]
+    )
+
+    collect(
+        "IAM instance profile associations",
+        lambda: ec2.describe_iam_instance_profile_associations(
+            Filters=[
+                {"Name": "instance-id", "Values": [target]}
+            ]
+        )["IamInstanceProfileAssociations"]
+    )
+
+    collect(
+        "Requested IAM instance profile and roles",
+        lambda: iam.get_instance_profile(
+            InstanceProfileName=profile
+        )["InstanceProfile"]
+    )
+
+    collect(
+        "SSM managed node registration",
+        lambda: ssm.describe_instance_information(
+            Filters=[
+                {"Key": "InstanceIds", "Values": [target]}
+            ]
+        )["InstanceInformationList"]
+    )
+
+    collect(
+        "VPC DNS resolution",
+        lambda: ec2.describe_vpc_attribute(
+            VpcId=expected_vpc,
+            Attribute="enableDnsSupport"
+        )
+    )
+
+    collect(
+        "VPC DNS hostnames",
+        lambda: ec2.describe_vpc_attribute(
+            VpcId=expected_vpc,
+            Attribute="enableDnsHostnames"
+        )
+    )
+
+    def endpoint_summary():
+        region = ec2.meta.region_name
+        endpoints = [
+            endpoint
+            for page in ec2.get_paginator(
+                "describe_vpc_endpoints"
+            ).paginate(
+                Filters=[
+                    {"Name": "vpc-id", "Values": [expected_vpc]},
+                    {
+                        "Name": "service-name",
+                        "Values": [
+                            "com.amazonaws." + region + ".ssm",
+                            "com.amazonaws." + region + ".ssmmessages",
+                            "com.amazonaws." + region + ".ec2messages"
+                        ]
+                    }
+                ]
+            )
+            for endpoint in page["VpcEndpoints"]
+        ]
+
+        return [
+            {
+                "VpcEndpointId": endpoint.get("VpcEndpointId"),
+                "ServiceName": endpoint.get("ServiceName"),
+                "State": endpoint.get("State"),
+                "PrivateDnsEnabled": endpoint.get("PrivateDnsEnabled"),
+                "SubnetIds": endpoint.get("SubnetIds"),
+                "Groups": endpoint.get("Groups"),
+                "NetworkInterfaceIds": endpoint.get("NetworkInterfaceIds")
+            }
+            for endpoint in endpoints
+        ]
+
+    endpoints = collect("SSM VPC endpoints", endpoint_summary)
+
+    def security_groups():
+        group_ids = {
+            group["GroupId"]
+            for group in instance(target).get("SecurityGroups", [])
+        }
+
+        for endpoint in endpoints or []:
+            group_ids.update(
+                group["GroupId"]
+                for group in endpoint.get("Groups") or []
+            )
+
+        if not group_ids:
+            return []
+
+        return [
+            group
+            for page in ec2.get_paginator(
+                "describe_security_groups"
+            ).paginate(GroupIds=sorted(group_ids))
+            for group in page["SecurityGroups"]
+        ]
+
+    collect("Target and endpoint security groups", security_groups)
+
+    def subnet_routes():
+        subnet = instance(target)["SubnetId"]
+
+        routes = ec2.describe_route_tables(
+            Filters=[
+                {"Name": "association.subnet-id", "Values": [subnet]}
+            ]
+        )["RouteTables"]
+
+        if routes:
+            return routes
+
+        return ec2.describe_route_tables(
+            Filters=[
+                {"Name": "vpc-id", "Values": [expected_vpc]},
+                {"Name": "association.main", "Values": ["true"]}
+            ]
+        )["RouteTables"]
+
+    collect("Target subnet route table", subnet_routes)
+
+    collect(
+        "Target subnet network ACL",
+        lambda: ec2.describe_network_acls(
+            Filters=[
+                {
+                    "Name": "association.subnet-id",
+                    "Values": [instance(target)["SubnetId"]]
+                }
+            ]
+        )["NetworkAcls"]
+    )
+
+    log("===== SSM REGISTRATION TROUBLESHOOTING =====")
+    log("Verify the following:")
+    log("1. SSM Agent service startup and agent logs.")
+    log("2. IAM role permissions for Systems Manager.")
+    log("3. Instance access to IMDS credentials.")
+    log("4. DNS resolution of regional SSM endpoints.")
+    log("5. HTTPS TCP/443 connectivity to required endpoints.")
+    log("6. Endpoint policies, security groups, routes and network ACLs.")
+    log("7. Transit Gateway and inspection firewall policies, if applicable.")
+    log("8. Restored guest operating system network configuration.")
+    log("AWS-side inventory does not prove guest-level connectivity.")
+    log("Missing local VPC endpoints may be valid with centralized endpoints.")
+    log("Target and rollback snapshots have been retained.")
+    log("===== END SSM REGISTRATION FAILURE DIAGNOSTICS =====")
+
+
 log("===== WAIT FOR SSM ONLINE =====")
 
 
@@ -355,12 +546,20 @@ def ssm_online():
     )
 
 
-wait_until(
-    "Waiting for recovered instance SSM registration",
-    ssm_online,
-    attempts=90,
-    delay=10
-)
+try:
+    wait_until(
+        "Waiting for recovered instance SSM registration",
+        ssm_online,
+        attempts=90,
+        delay=10
+    )
+except RuntimeError as exc:
+    if str(exc) == "Timeout: Waiting for recovered instance SSM registration":
+        try:
+            collect_ssm_registration_diagnostics()
+        except Exception as diagnostic_error:
+            log("Diagnostic collection failed: " + str(diagnostic_error))
+    raise
 
 log("===== FUNCTIONAL SSM VALIDATION =====")
 
