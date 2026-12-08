@@ -35,7 +35,7 @@ flowchart TD
     N --> O[Recovery successful]
 ```
 
-The recovery architecture consists of exactly three job templates.
+The Linux offline recovery architecture consists of exactly three job templates.
 
 | Stage | Playbook | Responsibility |
 | --- | --- | --- |
@@ -382,7 +382,7 @@ Do not introduce a separate recovery-specific controller
 provisioning playbook.
 
 The centralized organizational configuration must define exactly
-three recovery job templates.
+three Linux offline recovery job templates.
 
 | Job template | Playbook |
 | --- | --- |
@@ -719,3 +719,116 @@ storage compatibility or production readiness.
 - [AWS Session Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html)
 - [AWX Job Templates](https://docs.ansible.com/projects/awx/en/24.6.1/userguide/job_templates.html)
 - [Ansible awx.awx.job_template](https://docs.ansible.com/projects/ansible/latest/collections/awx/awx/job_template_module.html)
+
+## 20. SSM Bootstrap for Existing Agents
+
+This recovery pattern applies to Windows and Linux EC2 workloads
+with an existing functional SSM Agent.
+
+It does not require offline EBS remediation.
+
+```mermaid
+flowchart TD
+    A[Recovered EC2] --> B[Validate target and IAM profile]
+    B --> C[Associate approved instance profile]
+    C --> D[Ensure EC2 is running]
+    D --> E[Validate EC2 health]
+    E --> F[Wait for SSM registration]
+    F --> G{Operating system}
+    G -->|Windows| H[PowerShell validation]
+    G -->|Linux| I[Shell validation]
+    H --> J[SSM bootstrap successful]
+    I --> J
+```
+
+### Playbook and role
+
+- Playbook: `playbooks/recovery/bootstrap_ssm.yml`
+- Role: `ire_platform.aws.ssm_bootstrap`
+- Job template: `F:IRE SSM Bootstrap - Existing Agent`
+
+The role reuses the existing mandatory AssumeRole implementation.
+
+### Launch variables
+
+```yaml
+recovered_instance_id: i-REPLACE_TARGET
+recovered_expected_vpc_id: vpc-REPLACE_VPC
+recovered_instance_profile_name: approved-recovery-instance-profile
+```
+
+Environment identity and AssumeRole variables must be supplied
+through the existing approved controller configuration.
+
+### Optional variables
+
+| Variable | Default |
+| --- | --- |
+| ssm_bootstrap_registration_timeout | 900 seconds |
+| ssm_bootstrap_poll_interval | 10 seconds |
+
+### Prerequisites
+
+- Existing functional SSM Agent installed and running.
+- Approved EC2 instance profile with required SSM permissions.
+- Access to instance metadata credentials.
+- Connectivity to required regional Systems Manager endpoints.
+- Authorization to start the recovered instance if stopped.
+- Required EC2, IAM and SSM permissions through AssumeRole.
+
+### Behavior
+
+The role associates the requested instance profile if none exists.
+
+An existing correct profile is retained.
+
+Conflicting profiles are not automatically replaced.
+
+Stopped instances are started. Running instances are not restarted.
+
+The role waits for SSM registration and discovers the operating system
+through Systems Manager.
+
+Windows validation uses AWS-RunPowerShellScript.
+
+Linux validation uses AWS-RunShellScript and expects a systemd-managed
+amazon-ssm-agent service.
+
+Successful execution publishes SSM_BOOTSTRAP_SUCCESS.
+
+No EBS volumes are detached or modified. No rollback snapshots or
+recovery helper are required. The agent is not installed or repaired.
+
+The existence of an ssm-user account is not required for registration.
+
+Run Command validation does not establish interactive administrative
+access. Session Manager access must be validated separately where needed.
+
+### Controller integration
+
+Add one bootstrap job template through the existing centralized
+controller Configuration as Code framework.
+
+Retain the three existing Linux offline recovery templates.
+
+The bootstrap job template must use the approved project, execution
+environment, inventory and AWS bootstrap credential.
+
+Set ask_variables_on_launch to true and allow_simultaneous to false.
+
+### Recovery pattern selection
+
+| Scenario | Recovery pattern |
+| --- | --- |
+| Windows with functional SSM Agent | Existing-agent bootstrap |
+| Linux with functional SSM Agent | Existing-agent bootstrap |
+| Linux without functional SSM Agent | Linux offline recovery |
+| Windows without functional SSM Agent | Future Windows offline recovery |
+
+### Qualification status
+
+The existing-agent bootstrap implementation requires functional
+qualification against approved Windows and Linux test workloads.
+
+The previously qualified Linux offline recovery implementation
+remains unchanged.

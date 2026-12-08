@@ -1,0 +1,16 @@
+---
+- name: Bootstrap SSM for recovered EC2 with existing agent
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  tasks:
+    - name: Assume approved IRE AWS role
+      ansible.builtin.include_role:
+        name: ire_platform.aws.assume_role
+      vars:
+        assume_role_application_name: ire-recovered-ssm
+
+    - name: Bootstrap recovered EC2 Systems Manager access
+      ansible.builtin.import_role:
+        name: ire_platform.aws.ssm_bootstrap
