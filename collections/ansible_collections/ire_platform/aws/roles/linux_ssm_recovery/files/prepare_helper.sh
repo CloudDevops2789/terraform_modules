@@ -4,6 +4,8 @@ set -euo pipefail
 echo "===== PREPARE RECOVERY HELPER ====="
 
 declare -A REQUIRED_TOOLS=(
+    [dmsetup]=device-mapper
+    [vgs]=lvm2
     [lvs]=lvm2
     [pvs]=lvm2
     [lvchange]=lvm2

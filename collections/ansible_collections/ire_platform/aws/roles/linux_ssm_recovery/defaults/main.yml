@@ -16,3 +16,8 @@ recovered_helper_device_candidates:
   - /dev/sdn
   - /dev/sdo
   - /dev/sdp
+
+# Explicitly approved additional system EBS volumes; never infer from disk order.
+recovered_system_volume_ids: []
+# Approval required for transaction-local RPM signature exception after GPG validation.
+recovered_allow_detached_signature_install: false

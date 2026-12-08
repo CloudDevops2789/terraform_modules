@@ -2,7 +2,9 @@
 set -euo pipefail
 
 VOLUME_ID="$1"
-SERIAL="${VOLUME_ID//-/}"
+# Comma-separated, explicitly approved EBS IDs; root is always first.
+IFS=, read -ra VOLUME_IDS <<< "$VOLUME_ID"
+[[ ${#VOLUME_IDS[@]} -gt 0 ]] || exit 1
 WORK=$(mktemp -d /mnt/ire-ssm.XXXXXX)
 ROOT="$WORK/root"
 PROBE="$WORK/probe"
@@ -13,6 +15,7 @@ MOUNTS=()
 ACTIVE_LVS=()
 LVM_PVS=""
 PACKAGE_DIR=""
+TARGET_PACKAGE_DIR=""
 
 fail() {
     echo "ERROR: $*" >&2
@@ -23,6 +26,10 @@ cleanup() {
     local rc=$?
     trap - EXIT
 
+    if [[ -n "$TARGET_PACKAGE_DIR" && -d "$TARGET_PACKAGE_DIR" ]]; then
+        rm -f -- "$TARGET_PACKAGE_DIR/amazon-ssm-agent.rpm" "$TARGET_PACKAGE_DIR/amazon-ssm-agent.gpg" || rc=1
+        rmdir -- "$TARGET_PACKAGE_DIR" || rc=1
+    fi
     sync
 
     if mountpoint -q "$PROBE"; then
@@ -63,96 +70,85 @@ echo "===== DISCOVER RECOVERY DISK ====="
 
 udevadm settle
 
-mapfile -t DISKS < <(
-    lsblk -dn -o PATH,SERIAL,TYPE |
-    awk -v serial="$SERIAL" \
-      '$2 == serial && $3 == "disk" {print $1}'
-)
+DISKS=()
+for ID in "${VOLUME_IDS[@]}"; do
+    [[ "$ID" =~ ^vol-[0-9a-f]+$ ]] || fail "Invalid EBS ID: $ID"
+    SERIAL="${ID//-/}"
+    mapfile -t FOUND < <(lsblk -dn -o PATH,SERIAL,TYPE | awk -v serial="$SERIAL" '$2 == serial && $3 == "disk" {print $1}')
+    [[ ${#FOUND[@]} -eq 1 ]] || fail "Cannot uniquely identify EBS $ID"
+    DISKS+=("${FOUND[0]}")
+    echo "Recovery disk: $ID ${FOUND[0]}"
+    if lsblk -nr -o MOUNTPOINTS "${FOUND[0]}" | grep -q '[^[:space:]]'; then
+        fail "Recovery disk has mounts or swap: $ID"
+    fi
+done
+[[ $(printf '%s\n' "${DISKS[@]}" | sort -u | wc -l) -eq ${#DISKS[@]} ]] || fail "Duplicate recovery disks"
 
-[[ ${#DISKS[@]} -eq 1 ]] ||
-    fail "Recovery disk cannot be identified uniquely"
-
-DISK="${DISKS[0]}"
-
-echo "Recovery disk: $DISK"
-
-if lsblk -nr -o MOUNTPOINT "$DISK" |
-    grep -q '[^[:space:]]'; then
-    fail "Recovery disk already contains mounted filesystems"
-fi
+recovery_lsblk() {
+    local disk
+    for disk in "${DISKS[@]}"; do lsblk "$@" "$disk"; done | sort -u
+}
 
 echo "===== DISCOVER FILESYSTEM LAYOUT ====="
-
-mapfile -t PVS < <(
-    lsblk -nrpo PATH,FSTYPE "$DISK" |
-    awk '$2 == "LVM2_member" {print $1}'
-)
-
+mapfile -t PVS < <(recovery_lsblk -nrpo PATH,FSTYPE | awk '$2 == "LVM2_member" {print $1}')
 if (( ${#PVS[@]} > 0 )); then
-
-    echo "LVM layout detected"
-
     LVM_PVS=$(IFS=,; echo "${PVS[*]}")
-
-    mapfile -t VGS < <(
-        pvs --readonly --devices "$LVM_PVS" \
-          --noheadings -o vg_name |
-        awk 'NF {print $1}' | sort -u
-    )
-
-    [[ ${#VGS[@]} -eq 1 ]] ||
-        fail "Expected one recovery volume group"
-
-    VG="${VGS[0]}"
-
-    echo "Recovery volume group: $VG"
-
-    mapfile -t HOST_VGS < <(
-        pvs --readonly --noheadings \
-          --separator '|' -o pv_name,vg_name |
-        sed 's/ //g' |
-        awk -F'|' -v vg="$VG" '$2 == vg {print $1}'
-    )
-
-    for PV in "${HOST_VGS[@]}"; do
-        FOUND=false
-
-        for RECOVERY_PV in "${PVS[@]}"; do
-            if [[ "$(readlink -f "$PV")" == "$(readlink -f "$RECOVERY_PV")" ]]; then
-                FOUND=true
+    # Explicitly scan every visible PV to detect collisions even with a devices file.
+    mapfile -t ALL_PVS < <(lsblk -nrpo PATH,FSTYPE | awk '$2 == "LVM2_member" {print $1}' | sort -u)
+    ALL_PV_LIST=$(IFS=,; echo "${ALL_PVS[*]}")
+    INVENTORY=$(pvs --readonly --devices "$ALL_PV_LIST" --noheadings --separator '|' -o pv_name,pv_uuid,vg_name,vg_uuid | sed 's/ //g')
+    SCOPED=$(pvs --readonly --devices "$LVM_PVS" --noheadings --separator '|' -o pv_name,pv_uuid,vg_name,vg_uuid | sed 's/ //g')
+    [[ -n "$SCOPED" ]] || fail "No readable recovery PV metadata"
+    mapfile -t VGS < <(printf '%s\n' "$SCOPED" | awk -F'|' 'NF==4 && $3!="" {print $3 "|" $4}' | sort -u)
+    [[ ${#VGS[@]} -gt 0 ]] || fail "No recovery VG found"
+    # Reject missing PVs and colliding names/identities before changing activation.
+    for ENTRY in "${VGS[@]}"; do
+        IFS='|' read -r VG VG_UUID <<< "$ENTRY"
+        echo "Recovery volume group: $VG ($VG_UUID)"
+        while IFS='|' read -r PV PV_UUID NAME UUID; do
+            if [[ "$NAME" == "$VG" || "$UUID" == "$VG_UUID" ]]; then
+                [[ "$NAME" == "$VG" && "$UUID" == "$VG_UUID" ]] || fail "Duplicate VG identity: $VG"
+                FOUND=false
+                for RECOVERY_PV in "${PVS[@]}"; do
+                    [[ "$(readlink -f "$PV")" != "$(readlink -f "$RECOVERY_PV")" ]] || FOUND=true
+                done
+                [[ "$FOUND" == true ]] || fail "VG $VG spans an unapproved PV: $PV"
             fi
-        done
-
-        [[ "$FOUND" == true ]] ||
-            fail "Recovery VG conflicts with another physical volume"
+        done <<< "$INVENTORY"
+        EXPECTED=$(vgs --readonly --devices "$LVM_PVS" --noheadings -o pv_count "$VG" | xargs)
+        PRESENT=$(printf '%s\n' "$SCOPED" | awk -F'|' -v id="$VG_UUID" '$4==id {n++} END {print n+0}')
+        [[ "$EXPECTED" =~ ^[0-9]+$ && "$EXPECTED" == "$PRESENT" ]] || fail "Incomplete VG $VG: expected $EXPECTED PVs, found $PRESENT"
+        LV_REPORT=$(lvs --devices "$LVM_PVS" --noheadings --separator '|' -o lv_path,lv_attr,segtype "$VG" | sed 's/ //g' | sort -u)
+        [[ -n "$LV_REPORT" ]] || fail "No readable LVs in $VG"
+        while IFS='|' read -r LV ATTR SEGTYPE; do
+            [[ "${ATTR:0:1}" == '-' && ( "$SEGTYPE" == linear || "$SEGTYPE" == striped ) ]] || fail "Unsupported LV: $LV ($SEGTYPE)"
+            if [[ "${ATTR:4:1}" == a ]]; then
+                [[ -b "$LV" && "${ATTR:5:1}" != o ]] || fail "Active LV is in use: $LV"
+                OPEN=$(dmsetup info -c --noheadings -o open "$LV" | xargs)
+                [[ "$OPEN" == 0 ]] || fail "Active LV has open references: $LV ($OPEN)"
+            fi
+        done <<< "$LV_REPORT"
     done
-
-    mapfile -t LVS < <(
-        lvs --readonly --devices "$LVM_PVS" \
-          --noheadings -o lv_path "$VG" |
-        awk 'NF {print $1}'
-    )
-
-    for LV in "${LVS[@]}"; do
-
-        ATTR=$(lvs --devices "$LVM_PVS" \
-          --noheadings -o lv_attr "$LV" | xargs)
-
-        [[ "${ATTR:0:1}" == "-" ]] ||
-            fail "Unsupported logical volume type: $LV"
-
-        [[ "${ATTR:4:1}" != "a" ]] ||
-            fail "Recovery logical volume already active: $LV"
-
-        lvchange -ay --devices "$LVM_PVS" "$LV"
-
-        ACTIVE_LVS+=("$LV")
+    for ENTRY in "${VGS[@]}"; do
+        VG=${ENTRY%%|*}
+        LV_REPORT=$(lvs --devices "$LVM_PVS" --noheadings --separator '|' -o lv_path,lv_attr "$VG" | sed 's/ //g')
+        while IFS='|' read -r LV ATTR; do
+            if [[ "${ATTR:4:1}" == a ]]; then
+                echo "Using already-active, unused recovery LV: $LV"
+            else
+                lvchange -ay --devices "$LVM_PVS" "$LV"
+            fi
+            ACTIVE_LVS+=("$LV")
+        done <<< "$LV_REPORT"
     done
-
     udevadm settle
-
 else
     echo "Standard partition layout detected"
+fi
+
+# Never assemble unsupported device stacks automatically.
+if recovery_lsblk -nrpo TYPE,FSTYPE | grep -Eq '(^|[[:space:]])(crypto_LUKS|linux_raid_member|btrfs|zfs_member|mpath|crypt|raid[0-9]+)([[:space:]]|$)'; then
+    fail "Unsupported storage stack on approved recovery EBS"
 fi
 
 echo "===== DISCOVER ROOT FILESYSTEM ====="
@@ -175,15 +171,15 @@ while read -r DEVICE FSTYPE; do
             ;;
     esac
 
-    if [[ -f "$PROBE/etc/os-release" &&
+    if [[ -f "$PROBE/etc/passwd" &&
           -f "$PROBE/etc/fstab" &&
-          -d "$PROBE/usr" ]]; then
+          -d "$PROBE/usr" && -d "$PROBE/var" ]]; then
         ROOT_DEVICES+=("$DEVICE")
     fi
 
     umount "$PROBE"
 
-done < <(lsblk -nrpo PATH,FSTYPE "$DISK" | sort -u)
+done < <(lsblk -nrpo PATH,FSTYPE "${DISKS[0]}" | sort -u)
 
 [[ ${#ROOT_DEVICES[@]} -eq 1 ]] ||
     fail "Unable to identify a unique root filesystem"
@@ -198,6 +194,10 @@ mount_recovery_fs() {
     local fstype
 
     fstype=$(blkid -s TYPE -o value "$device")
+    [[ "$destination" == "$ROOT" || "$destination" == "$ROOT/"* ]] || fail "Mount outside recovery root"
+    if mountpoint -q "$destination"; then
+        fail "Duplicate or occupied mount point: $destination"
+    fi
 
     [[ -d "$destination" ]] ||
         fail "Missing mount directory: $destination"
@@ -227,7 +227,7 @@ mount_recovery_fs "$ROOT_DEVICE" "$ROOT"
 echo "===== MOUNT REQUIRED SYSTEM FILESYSTEMS ====="
 
 mapfile -t RECOVERY_DEVICES < <(
-    lsblk -nrpo PATH "$DISK" |
+    recovery_lsblk -nrpo PATH |
     while read -r DEVICE; do
         readlink -f "$DEVICE"
     done | sort -u
@@ -237,7 +237,7 @@ resolve_recovery_device() {
     local source="$1"
     local candidate
     local actual
-    local match
+    local match field
     local -a matches=()
 
     for candidate in "${RECOVERY_DEVICES[@]}"; do
@@ -245,19 +245,21 @@ resolve_recovery_device() {
         match=false
 
         case "$source" in
-            UUID=*)
-                actual=$(blkid -s UUID -o value \
-                  "$candidate" 2>/dev/null || true)
-                [[ "$actual" == "${source#UUID=}" ]] &&
-                    match=true
+            UUID=*|LABEL=*|PARTUUID=*|PARTLABEL=*)
+                actual=$(blkid -s "${source%%=*}" -o value "$candidate" 2>/dev/null || true)
+                [[ -n "$actual" && "$actual" == "${source#*=}" ]] && match=true
                 ;;
-            LABEL=*)
-                actual=$(blkid -s LABEL -o value \
-                  "$candidate" 2>/dev/null || true)
-                [[ "$actual" == "${source#LABEL=}" ]] &&
-                    match=true
+            /dev/disk/by-uuid/*|/dev/disk/by-label/*|/dev/disk/by-partuuid/*|/dev/disk/by-partlabel/*)
+                case "$source" in
+                    */by-uuid/*) field=UUID ;;
+                    */by-label/*) field=LABEL ;;
+                    */by-partuuid/*) field=PARTUUID ;;
+                    *) field=PARTLABEL ;;
+                esac
+                actual=$(blkid -s "$field" -o value "$candidate" 2>/dev/null || true)
+                [[ -n "$actual" && "$actual" == "${source##*/}" ]] && match=true
                 ;;
-            /dev/*)
+            /dev/mapper/*|/dev/*/*)
                 [[ -b "$source" ]] &&
                 [[ "$(readlink -f "$source")" == "$candidate" ]] && match=true
                 ;;
@@ -273,33 +275,25 @@ resolve_recovery_device() {
     printf '%s\n' "${matches[0]}"
 }
 
-while read -r SOURCE DESTINATION; do
-
+# Resolve every selected mount before mounting children. Unknown local system
+# filesystems are errors, not silent skips. Application mounts outside these
+# trees, network mounts and swap are deliberately not mounted.
+while read -r SOURCE DESTINATION FSTYPE; do
+    [[ "$DESTINATION" != *\\* && "$DESTINATION" != *'/../'* && "$DESTINATION" != */.. ]] || fail "Unsupported escaped or traversal mount: $DESTINATION"
+    case "$FSTYPE" in
+        xfs|ext4|ext3) ;;
+        tmpfs|devtmpfs|proc|sysfs|devpts|swap) echo "Skipping pseudo filesystem: $DESTINATION ($FSTYPE)"; continue ;;
+        nfs|nfs4|cifs|smb3) fail "Network-backed system filesystem requires explicit qualification: $DESTINATION" ;;
+        *) fail "Unsupported required filesystem: $DESTINATION ($FSTYPE)" ;;
+    esac
     if ! DEVICE=$(resolve_recovery_device "$SOURCE"); then
-        case "$DESTINATION" in
-            /var/lib/amazon*|/var/log/amazon*|/usr*|/etc*|/opt|/var|/var/log|/var/lib|/tmp|/var/tmp|/root)
-                fail "Required filesystem unavailable: $DESTINATION"
-                ;;
-            *)
-                echo "Skipping unavailable unrelated mount: $DESTINATION"
-                continue
-                ;;
-        esac
+        fail "Required filesystem unavailable or ambiguous: $DESTINATION source=$SOURCE; approved EBS=$VOLUME_ID"
     fi
-
+    [[ "$(readlink -f "$DEVICE")" != "$(readlink -f "$ROOT_DEVICE")" ]] || fail "Root device reused by $DESTINATION"
     echo "Mounting $DEVICE at $DESTINATION"
-
     mount_recovery_fs "$DEVICE" "$ROOT$DESTINATION"
-
 done < <(
-    awk '
-      $1 !~ /^#/ &&
-      $2 ~ /^\/(usr|var|opt|tmp|etc|root)(\/|$)/ &&
-      $3 ~ /^(xfs|ext4|ext3)$/ {
-          print $1, $2
-      }
-    ' "$ROOT/etc/fstab" |
-    sort -k2,2
+    awk '$1 !~ /^#/ && $2 ~ /^\/(usr|var|opt|tmp|etc|root)(\/|$)/ && NF>=3 {print $1, $2, $3}' "$ROOT/etc/fstab" | sort -k2,2
 )
 
 findmnt -R "$ROOT"
@@ -311,7 +305,13 @@ cat "$ROOT/etc/os-release"
 [[ -x "$ROOT/usr/bin/rpm" ]] ||
     fail "Recovered OS does not support RPM installation"
 
-TARGET_ARCH=$(chroot "$ROOT" uname -m)
+TARGET_ELF=$(file -b "$ROOT/usr/bin/rpm")
+case "$TARGET_ELF" in
+    *x86-64*) TARGET_ARCH=x86_64 ;;
+    *aarch64*|*ARM\ aarch64*) TARGET_ARCH=aarch64 ;;
+    *) fail "Cannot determine target RPM architecture: $TARGET_ELF" ;;
+esac
+[[ "$TARGET_ARCH" == "$(uname -m)" ]] || fail "Helper/target architecture mismatch"
 
 case "$TARGET_ARCH" in
     x86_64)
@@ -358,13 +358,15 @@ ACTUAL_FINGERPRINT=$(
 [[ "$ACTUAL_FINGERPRINT" == "$KEY_FINGERPRINT" ]] ||
     fail "AWS SSM signing key fingerprint mismatch"
 
-gpg --homedir "$PACKAGE_DIR/gnupg" \
-  --batch --verify \
+gpg --homedir "$PACKAGE_DIR/gnupg" --batch --status-fd 1 --verify \
   "$PACKAGE_DIR/amazon-ssm-agent.rpm.sig" \
-  "$PACKAGE_DIR/amazon-ssm-agent.rpm"
+  "$PACKAGE_DIR/amazon-ssm-agent.rpm" > "$PACKAGE_DIR/verify.status"
+# Require the pinned primary key and SHA-256/384/512 detached signature.
+awk -v fp="$KEY_FINGERPRINT" '$2=="VALIDSIG" && ($3==fp || $NF==fp) && ($10==8 || $10==9 || $10==10) {ok=1} END {exit !ok}' "$PACKAGE_DIR/verify.status" || fail "Detached signature not from approved key with strong digest"
 
 echo "===== INSTALL OR REPAIR SSM AGENT ====="
 
+[[ "$(realpath -e "$ROOT/var/tmp")" == "$ROOT/var/tmp" ]] || fail "Unsafe package staging directory"
 TARGET_PACKAGE_DIR=$(mktemp -d "$ROOT/var/tmp/ire-ssm.XXXXXX")
 TARGET_PACKAGE_PATH="${TARGET_PACKAGE_DIR#"$ROOT"}"
 
@@ -376,17 +378,25 @@ install -m 0600 \
   "$PACKAGE_DIR/amazon-ssm-agent.gpg" \
   "$TARGET_PACKAGE_DIR/amazon-ssm-agent.gpg"
 
-chroot "$ROOT" rpm --import \
-  "$TARGET_PACKAGE_PATH/amazon-ssm-agent.gpg"
-
-chroot "$ROOT" rpm -Uvh --replacepkgs \
-  "$TARGET_PACKAGE_PATH/amazon-ssm-agent.rpm"
+if chroot "$ROOT" rpm --import "$TARGET_PACKAGE_PATH/amazon-ssm-agent.gpg" > "$PACKAGE_DIR/import.log" 2>&1; then
+    chroot "$ROOT" rpm -Uvh --replacepkgs "$TARGET_PACKAGE_PATH/amazon-ssm-agent.rpm"
+else
+    cat "$PACKAGE_DIR/import.log" >&2
+    # Explicitly authorized, transaction-local exception for the known SHA-1
+    # certificate rejection only. Detached signature already verified above.
+    [[ "${3:-false}" == true ]] || fail "RPM key import rejected; approved detached-signature exception required"
+    grep -Eiq 'SHA.?1.*not considered secure|SHA.?1.*not supported|SHA.?1.*disabled' "$PACKAGE_DIR/import.log" || fail "Unexpected RPM import failure"
+    echo "Using approved detached-signature verification exception for this RPM transaction"
+    cmp "$PACKAGE_DIR/amazon-ssm-agent.rpm" "$TARGET_PACKAGE_DIR/amazon-ssm-agent.rpm" || fail "Package changed during staging"
+    chroot "$ROOT" rpm -Uvh --replacepkgs --nosignature "$TARGET_PACKAGE_PATH/amazon-ssm-agent.rpm"
+fi
 
 chroot "$ROOT" rpm -q amazon-ssm-agent
 
 rm -f -- "$TARGET_PACKAGE_DIR/amazon-ssm-agent.rpm"
 rm -f -- "$TARGET_PACKAGE_DIR/amazon-ssm-agent.gpg"
 rmdir "$TARGET_PACKAGE_DIR"
+TARGET_PACKAGE_DIR=""
 
 echo "===== ENABLE SSM AGENT ====="
 
@@ -396,7 +406,8 @@ echo "===== CONFIGURE SSM USER SUDO ====="
 
 SUDOERS="$ROOT/etc/sudoers"
 
-[[ -f "$SUDOERS" ]] || fail "Target sudoers file missing"
+[[ -f "$SUDOERS" && "$(realpath -e "$SUDOERS")" == "$SUDOERS" ]] || fail "Target sudoers missing or unsafe"
+[[ "$(realpath -m "$ROOT/etc/sudoers.d/ssm-agent-users")" == "$ROOT/etc/sudoers.d/ssm-agent-users" ]] || fail "Unsafe sudoers drop-in path"
 
 if ! grep -Eq "^[[:space:]]*(@includedir|#includedir)[[:space:]]+/etc/sudoers\.d/?([[:space:]]|$)" "$SUDOERS"; then
     echo "Enabling sudoers.d directory inclusion"
